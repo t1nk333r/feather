@@ -113,7 +113,7 @@ So `http://feather.aloqaili.xyz` is the canonical base in use today. Confirm wit
 
 ## Canonical base URL — already decided, do not re-litigate
 
-The operator's canonical base is **`http://feather.aloqaili.xyz`** (no trailing slash, plain HTTP). Verified against the live catalog on 2026-08-11:
+The operator's canonical base is **`https://feather.aloqaili.xyz`** (no trailing slash, **HTTPS**). Corrected 2026-08-11: `http://feather.aloqaili.xyz` 301-redirects to `https://`, so the plain-HTTP value inferred from the old catalog was wrong. Setting `http://` would make every device eat a redirect on every download. Verified against the live catalog on 2026-08-11:
 
 ```
  5  http://feather.aloqaili.xyz      <- this app, canonical
@@ -210,7 +210,7 @@ Note the original concatenated `request.url_root + 'source.json'` — `url_root`
 
 Add to `.env`:
 ```
-PUBLIC_BASE_URL=http://feather.aloqaili.xyz
+PUBLIC_BASE_URL=https://feather.aloqaili.xyz
 ```
 
 **Confirm the exact value with the operator first.** The catalog currently uses `http://feather.aloqaili.xyz` (plain HTTP, no port) — derive it from the live data rather than guessing:
