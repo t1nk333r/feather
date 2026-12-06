@@ -65,9 +65,9 @@ Open `http://<host>:7000`, sign in with `ADMIN_PASSWORD`, and add an app. Put a 
 
 | Device | How |
 |---|---|
-| iPhone with Feather | Scan the QR code on the admin page or `/store`, or open `feather://<host>/source.json` |
+| iPhone with Feather | Scan the QR code on the admin **Share** tab or `/store`, or open `feather://<host>/source.json` |
 | iPhone with AltStore | Add the source `https://<host>/source.json` |
-| Android with F-Droid or Droid-ify | Scan the Android QR code (`fdroidrepos://<host>/fdroid/repo?fingerprint=…`), or add `https://<host>/fdroid/repo` and enter the fingerprint from the Android tab |
+| Android with F-Droid or Droid-ify | Scan the Android QR code (`fdroidrepos://<host>/fdroid/repo?fingerprint=…`), or copy the repository URL, which carries the fingerprint, from the admin **Share** tab |
 | Any browser | Open `https://<host>/store` for search, details, version history, downloads, and the buttons and QR codes above |
 
 `/store` reads only `/source.json` and the F-Droid index, the same public documents that devices fetch. It never shows anything a subscriber couldn't already see.
@@ -78,7 +78,7 @@ Open `http://<host>:7000`, sign in with `ADMIN_PASSWORD`, and add an app. Put a 
 
 | Method | iOS | Android | Where |
 |---|---|---|---|
-| Upload a file or paste a URL | ✓ | ✓ | admin page, **Add** or **Android** tab |
+| Upload a file or paste a URL | ✓ | ✓ | **Apps** tab, *Add app* (one dialog for both) |
 | HTTP API with a token (scripts, CI) | ✓ | ✓ | `POST /api/publish`, see [`UPLOADING.md`](./UPLOADING.md) |
 | MCP server (AI agents) | ✓ | ✓ | `scripts/feather_mcp.py`, see [`UPLOADING.md`](./UPLOADING.md#mcp-server-for-agents) |
 | Import a GitHub/GitLab release | ✓ | ✓ | **Import** tab |
@@ -90,10 +90,10 @@ What every path has in common:
 
 - **The binary is the truth.** The server reads the iOS bundle ID or Android package name, and the version, from `Info.plist` or `AndroidManifest.xml`, never from the filename. Publishing a version that already exists stores nothing. Through `/api/publish`, though, an iOS repeat still declares any entitlement or privacy key that the app's `appPermissions` lacks, because AltStore and SideStore refuse to install without them.
 - **Bad files are refused up front.** The server rejects a file that isn't a real IPA (an HTML error page, for example) and gives the reason. It also rejects unsigned APKs, because F-Droid would never publish them and would not say so.
-- **Icons come from the binary.** If you don't supply an icon, the server uses the IPA's own icon files or the APK's launcher icon. It never replaces an icon you supplied or a real icon the app already has. For apps added before this existed, click **Fill missing icons** on the Apps tab. On Android, **Rebuild index** does it too. The server can't extract an iOS icon that exists only inside `Assets.car` or an Android icon that is vector-only, so those apps show the default icon.
+- **Icons come from the binary.** If you don't supply an icon, the server uses the IPA's own icon files or the APK's launcher icon. It never replaces an icon you supplied or a real icon the app already has. For apps added before this existed, choose **Fill missing icons** from the Apps tab's *More* menu. **Rebuild Android index** in the same menu does it for Android too. The server can't extract an iOS icon that exists only inside `Assets.car` or an Android icon that is vector-only, so those apps show the default icon.
 - **A different bundle ID is allowed, with a warning.** Renamed or patched builds often get their own catalog ID on purpose. Devices still install and update them by the IPA's real identifier, so the response tells you.
 
-Scripts and agents publish with a token. Create one on the **Source** tab (*API tokens*) and send the file to `POST /api/publish`. The one endpoint serves both platforms, and the platform, ID and version all come from the file:
+Scripts and agents publish with a token. Create one under **Settings**, *API tokens* and send the file to `POST /api/publish`. The one endpoint serves both platforms, and the platform, ID and version all come from the file:
 
 ```bash
 curl -H "Authorization: Bearer $FEATHER_TOKEN" -F file=@MyApp.ipa https://apps.example.com/api/publish
@@ -121,9 +121,9 @@ The first start creates `data/fdroid/keystore.p12`. **Back up that file and `FDR
 
 What to expect:
 
-- **Every rejected APK is reported.** If `fdroid update` skips or archives an APK (because of a corrupt signature, for example), the Android tab lists it under *Not published by F-Droid* and `data/fdroid/last-update.json` records it under `rejected`.
+- **Every rejected APK is reported.** If `fdroid update` skips or archives an APK (because of a corrupt signature, for example), the Apps tab shows a banner that lists it, as does **Settings**, *Android repository*, and `data/fdroid/last-update.json` records it under `rejected`.
 - **The sidecar kills a stuck rebuild** after `FDROID_UPDATE_TIMEOUT` seconds (default 1800), so one bad run can't freeze the index.
-- **Signer changes are flagged.** The server publishes a new version signed with a different key, but phones won't offer it as an update. The Android tab warns about mixed signers.
+- **Signer changes are flagged.** The server publishes a new version signed with a different key, but phones won't offer it as an update. The app's row and dialog on the Apps tab warn about mixed signers.
 - **Rebuild index** re-signs the index and fills missing icons. With Garage, it also uploads any APKs the bucket is missing.
 
 Troubleshooting:
