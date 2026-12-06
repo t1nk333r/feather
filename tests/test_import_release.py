@@ -27,6 +27,7 @@ import zlib
 
 import pytest
 from PIL import Image
+from urllib.parse import urlparse
 
 
 TEST_ADMIN_PASSWORD = "test-password-not-a-real-secret"
@@ -420,7 +421,7 @@ def test_import_existing_app_sets_icon_from_url(authed_client):
     assert events[-1]["stage"] == "done", events
     app_info = app_module.source_manager.get_app("com.example.app")
     assert "2.0.0" in [v["version"] for v in app_info["versions"]]
-    assert app_info["iconURL"].endswith("/icons/com.example.app/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.example.app/icon.png")
 
 
 def test_import_existing_app_auto_extracts_icon_when_missing(authed_client, tmp_path):
@@ -450,7 +451,7 @@ def test_import_existing_app_auto_extracts_icon_when_missing(authed_client, tmp_
     assert status == 200
     assert events[-1]["stage"] == "done", events
     app_info = app_module.source_manager.get_app("com.example.app")
-    assert app_info["iconURL"].endswith("/icons/com.example.app/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.example.app/icon.png")
 
 
 def test_import_new_app_requires_create_flag(authed_client):
@@ -712,7 +713,7 @@ def test_import_new_app_sets_icon_url(authed_client):
 
     app_info = app_module.source_manager.get_app("com.icon.app")
     assert app_info is not None
-    assert app_info["iconURL"].endswith("/icons/com.icon.app/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.icon.app/icon.png")
 
 
 def test_import_new_app_uses_release_body_as_description(authed_client):
@@ -934,7 +935,7 @@ def test_import_extracts_itunesartwork_icon(authed_client):
 
     app_info = app_module.source_manager.get_app("com.icon.itunesartwork")
     assert app_info is not None
-    assert app_info["iconURL"].endswith("/icons/com.icon.itunesartwork/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.icon.itunesartwork/icon.png")
     assert app_module.icon_storage.exists("com.icon.itunesartwork", "png")
 
 
@@ -980,7 +981,7 @@ def test_import_extracts_appicon_png(authed_client):
 
     app_info = app_module.source_manager.get_app("com.icon.appicon")
     assert app_info is not None
-    assert app_info["iconURL"].endswith("/icons/com.icon.appicon/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.icon.appicon/icon.png")
     assert app_module.icon_storage.exists("com.icon.appicon", "png")
 
 
@@ -1067,7 +1068,7 @@ def test_import_no_icon_falls_back_to_avatar(authed_client):
 
     app_info = app_module.source_manager.get_app("com.noicon.github")
     assert app_info is not None
-    assert app_info["iconURL"].endswith("/icons/com.noicon.github/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.noicon.github/icon.png")
 
 
 def test_import_gitlab_no_icon_no_avatar(authed_client):
@@ -1169,7 +1170,7 @@ def test_import_explicit_icon_url_still_wins(authed_client):
 
     app_info = app_module.source_manager.get_app("com.icon.explicit")
     assert app_info is not None
-    assert app_info["iconURL"].endswith("/icons/com.icon.explicit/icon.png")
+    assert urlparse(app_info["iconURL"]).path.endswith("/icons/com.icon.explicit/icon.png")
 
 
 # ---------------------------------------------------------------------------

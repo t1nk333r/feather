@@ -21,6 +21,7 @@ from tests.test_release_source_ingest import (
 )
 from scripts import release_source_ingest as ingest
 from scripts.ipa_inspection import inspect_ipa, InspectionError
+from urllib.parse import urlparse
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
@@ -207,7 +208,8 @@ def test_add_app_existing_id_applies_the_new_icon(authed_client, tmp_path):
         "iconFile": (png, "icon.png")})
     assert resp.status_code == 200, resp.get_json()
     icon_url = json.loads((tmp_path / "source.json").read_text())["apps"][0]["iconURL"]
-    served = icon_url.rsplit("/icons/", 1)[1]
+    # The query is the icon's content version (?v=...), not part of the file name.
+    served = urlparse(icon_url).path.rsplit("/icons/", 1)[1]
     assert (tmp_path / "icons" / served).exists(), icon_url
 
 
