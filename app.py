@@ -1252,9 +1252,20 @@ def _valid_keep_previous(value):
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= RETENTION_MAX_PREVIOUS
 
 
-def load_retention():
-    """{"ios": {bundle_id: n}, "android": {package: n}}; never raises."""
+# An app's own policy may also be "all": keep every version even when a
+# global default is set. No policy at all means the app follows the default.
+RETENTION_KEEP_ALL = "all"
+
+
+def _valid_app_policy(value):
+    return value == RETENTION_KEEP_ALL or _valid_keep_previous(value)
+
+
+def _read_retention():
+    """The whole store: {"ios": {...}, "android": {...}, "default": n|None}.
+    Never raises; a missing or unreadable file means no policy anywhere."""
     data = {platform: {} for platform in RETENTION_PLATFORMS}
+    data["default"] = None
     try:
         with open(_retention_path(), 'r') as f:
             raw = json.load(f)
@@ -1268,25 +1279,40 @@ def load_retention():
             entries = raw.get(platform)
             if isinstance(entries, dict):
                 data[platform] = {k: v for k, v in entries.items()
-                                  if isinstance(k, str) and _valid_keep_previous(v)}
+                                  if isinstance(k, str) and _valid_app_policy(v)}
+        if _valid_keep_previous(raw.get("default")):
+            data["default"] = raw["default"]
     return data
 
 
+def load_retention():
+    """Per-app policies, {"ios": {bundle_id: n|"all"}, "android": {package: n|"all"}}; never raises."""
+    data = _read_retention()
+    return {platform: data[platform] for platform in RETENTION_PLATFORMS}
+
+
+def retention_default():
+    """The global default for apps without their own policy, or None (keep all)."""
+    return _read_retention()["default"]
+
+
 def retention_keep_previous(platform, app_id):
-    """How many versions before the newest one app keeps, or None for all."""
-    return load_retention()[platform].get(app_id)
+    """How many versions before the newest one app keeps, or None for all:
+    the app's own policy, else the global default."""
+    data = _read_retention()
+    policy = data[platform].get(app_id)
+    if policy == RETENTION_KEEP_ALL:
+        return None
+    return policy if policy is not None else data["default"]
 
 
-def set_retention(platform, app_id, keep_previous):
-    """Store one app's policy; None clears it. Raises if the write fails."""
+def _write_retention(mutate):
+    """Read the store, apply `mutate(data)`, and replace the file atomically.
+    Raises if the write fails."""
     with _RETENTION_WRITE_LOCK:
-        data = load_retention()
-        if keep_previous is None:
-            if app_id not in data[platform]:
-                return data
-            del data[platform][app_id]
-        else:
-            data[platform][app_id] = keep_previous
+        data = _read_retention()
+        if mutate(data) is False:
+            return data
         path = _retention_path()
         directory = os.path.dirname(path) or "."
         os.makedirs(directory, exist_ok=True)
@@ -1302,6 +1328,28 @@ def set_retention(platform, app_id, keep_previous):
                 os.remove(tmp_path)
             raise
     return data
+
+
+def set_retention(platform, app_id, keep_previous):
+    """Store one app's policy (a number or "all"); None clears it, so the
+    app follows the default. Raises if the write fails."""
+    def mutate(data):
+        if keep_previous is None:
+            if app_id not in data[platform]:
+                return False
+            del data[platform][app_id]
+        else:
+            data[platform][app_id] = keep_previous
+    return _write_retention(mutate)
+
+
+def set_retention_default(keep_previous):
+    """Store the global default; None removes it. Raises if the write fails."""
+    def mutate(data):
+        if data["default"] == keep_previous:
+            return False
+        data["default"] = keep_previous
+    return _write_retention(mutate)
 
 
 def _forget_retention(platform, app_id):
@@ -5848,7 +5896,9 @@ def _retention_target(data):
 @app.route('/api/retention', methods=['GET'])
 @requires_auth
 def get_retention():
-    return jsonify({"success": True, "retention": load_retention(), "maxPrevious": RETENTION_MAX_PREVIOUS})
+    data = _read_retention()
+    return jsonify({"success": True, "retention": {p: data[p] for p in RETENTION_PLATFORMS},
+                    "default": data["default"], "maxPrevious": RETENTION_MAX_PREVIOUS})
 
 
 # Retention deletes binaries, so setting and applying it are admin-session
@@ -5865,12 +5915,17 @@ def set_app_retention():
         keep = data.get('keepPreviousVersions')
         if keep == "":
             keep = None
-        if keep is not None and not _valid_keep_previous(keep):
+        if keep is not None and not _valid_app_policy(keep):
             raise ValueError(f"keepPreviousVersions must be a whole number from 0 to {RETENTION_MAX_PREVIOUS}, "
-                             "or null to keep every version")
+                             f'"{RETENTION_KEEP_ALL}" to keep every version, or null to follow the default')
         set_retention(platform, app_id, keep)
-        message = (f"{app_id} keeps every version" if keep is None else
-                   f"{app_id} keeps its newest version and {keep} before it; older ones are removed on the next update")
+        default = retention_default()
+        if keep == RETENTION_KEEP_ALL or (keep is None and default is None):
+            message = f"{app_id} keeps every version"
+        else:
+            n = keep if keep is not None else default
+            message = (f"{app_id} keeps its newest version and {n} before it"
+                       f"{' (the default)' if keep is None else ''}; older ones are removed on the next update")
         return jsonify({"success": True, "platform": platform, "id": app_id,
                         "keepPreviousVersions": keep, "message": message})
     except ValueError as e:
@@ -5893,7 +5948,7 @@ def apply_app_retention():
         platform, app_id = _retention_target(data)
         keep = retention_keep_previous(platform, app_id)
         if keep is None:
-            raise ValueError(f"{app_id} has no retention policy; set keepPreviousVersions first")
+            raise ValueError(f"{app_id} keeps every version; set a retention policy or a default first")
         if platform == "ios":
             ok, message, removed = source_manager.prune_versions(app_id, keep)
             if not ok:
@@ -5912,6 +5967,75 @@ def apply_app_retention():
     except Exception as e:
         logging.error(f"Error applying retention policy: {str(e)}")
         return jsonify({"success": False, "error": "Failed to apply the retention policy"}), 500
+
+@app.route('/api/retention/default', methods=['POST'])
+@requires_auth
+def set_default_retention():
+    """The policy of every app on both platforms that has none of its own."""
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        keep = data.get('keepPreviousVersions')
+        if keep == "":
+            keep = None
+        if keep is not None and not _valid_keep_previous(keep):
+            raise ValueError(f"keepPreviousVersions must be a whole number from 0 to {RETENTION_MAX_PREVIOUS}, "
+                             "or null to keep every version")
+        set_retention_default(keep)
+        message = ("Apps without their own policy keep every version" if keep is None else
+                   f"Apps without their own policy keep their newest version and {keep} before it; "
+                   "older ones are removed on each app's next update")
+        return jsonify({"success": True, "keepPreviousVersions": keep, "message": message})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        logging.error(f"Error saving the default retention policy: {str(e)}")
+        return jsonify({"success": False, "error": "Failed to save the default retention policy"}), 500
+
+
+@app.route('/api/retention/apply-all', methods=['POST'])
+@requires_auth
+def apply_all_retention():
+    """Prune every app on both platforms to its policy now, instead of on
+    each app's next update. Apps that keep every version are left alone."""
+    try:
+        apps, failed = [], []
+        for app_entry in (source_manager.load_source() or {}).get('apps', []):
+            bundle_id = app_entry.get('bundleIdentifier') if isinstance(app_entry, dict) else None
+            keep = retention_keep_previous("ios", bundle_id) if bundle_id else None
+            if keep is None:
+                continue
+            ok, message, removed = source_manager.prune_versions(bundle_id, keep)
+            if not ok:
+                failed.append(f"{bundle_id}: {message}")
+            elif removed:
+                apps.append({"platform": "ios", "id": bundle_id, "removed": removed})
+        for entry in android_repo.list_apps():
+            package = entry.get("package")
+            keep = retention_keep_previous("android", package)
+            if keep is None:
+                continue
+            try:
+                pruned = android_repo.prune_versions(package, keep)
+            except Exception as e:
+                logging.error(f"Error pruning {package}: {e}")
+                failed.append(f"{package}: prune failed")
+                continue
+            if pruned:
+                apps.append({"platform": "android", "id": package,
+                             "removed": sorted({item["versionName"] for item in pruned})})
+        removed_count = sum(len(a["removed"]) for a in apps)
+        message = (f"Removed {removed_count} older version{'s' if removed_count != 1 else ''} "
+                   f"from {len(apps)} app{'s' if len(apps) != 1 else ''}" if apps else "Nothing to remove")
+        if failed:
+            return jsonify({"success": False, "apps": apps, "failed": failed,
+                            "error": f"{message}; {len(failed)} failed: {'; '.join(failed)}"}), 500
+        return jsonify({"success": True, "apps": apps, "message": message})
+    except Exception as e:
+        logging.error(f"Error applying retention to every app: {str(e)}")
+        return jsonify({"success": False, "error": "Failed to apply retention"}), 500
+
 
 @app.route('/api/update-source', methods=['POST'])
 @requires_auth

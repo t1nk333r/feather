@@ -287,3 +287,108 @@ def test_a_corrupt_store_prunes_nothing(authed_client, tmp_path):
     (tmp_path / "retention.json").write_text("{not json")
     assert _publish_ipa(authed_client, "1.1.0")["pruned"] == []
     assert _ios_versions(tmp_path) == ["1.1.0", "1.0.0"]
+
+
+# --- global default ----------------------------------------------------------
+# One default applies to every app on both platforms that has no policy of
+# its own. A per-app number overrides it, and "all" keeps every version even
+# when a default is set. A per-app null means "follow the default".
+
+def _set_default(client, keep):
+    return client.post("/api/retention/default", json={"keepPreviousVersions": keep})
+
+
+def test_default_prunes_an_app_without_its_own_policy(authed_client, tmp_path):
+    assert _set_default(authed_client, 1).get_json()["success"] is True
+    _publish_ipa(authed_client, "1.1.0")
+    body = _publish_ipa(authed_client, "1.2.0")
+    assert body["pruned"] == [{"version": "1.0.0"}]
+    assert _ios_versions(tmp_path) == ["1.2.0", "1.1.0"]
+
+
+def test_an_app_policy_overrides_the_default(authed_client, tmp_path):
+    _set_default(authed_client, 0)
+    _set(authed_client, "ios", BUNDLE, 2)
+    for version in ("1.1.0", "1.2.0"):
+        _publish_ipa(authed_client, version)
+    assert _ios_versions(tmp_path) == ["1.2.0", "1.1.0", "1.0.0"]
+
+
+def test_keep_all_on_an_app_ignores_the_default(authed_client, tmp_path):
+    _set_default(authed_client, 0)
+    body = _set(authed_client, "ios", BUNDLE, "all").get_json()
+    assert body["success"] is True and body["keepPreviousVersions"] == "all"
+    for version in ("1.1.0", "1.2.0"):
+        assert _publish_ipa(authed_client, version)["pruned"] == []
+    assert _ios_versions(tmp_path) == ["1.2.0", "1.1.0", "1.0.0"]
+
+
+def test_clearing_an_app_policy_falls_back_to_the_default(authed_client, tmp_path):
+    _set_default(authed_client, 0)
+    _set(authed_client, "ios", BUNDLE, "all")
+    _set(authed_client, "ios", BUNDLE, None)
+    _publish_ipa(authed_client, "1.1.0")
+    assert _ios_versions(tmp_path) == ["1.1.0"]
+
+
+def test_clearing_the_default_keeps_every_version_again(authed_client, tmp_path):
+    _set_default(authed_client, 0)
+    assert _set_default(authed_client, None).get_json()["keepPreviousVersions"] is None
+    _publish_ipa(authed_client, "1.1.0")
+    assert _ios_versions(tmp_path) == ["1.1.0", "1.0.0"]
+
+
+def test_default_round_trips_and_survives_app_policies(authed_client, tmp_path):
+    _set_default(authed_client, 4)
+    _set(authed_client, "ios", BUNDLE, 1)
+    _set(authed_client, "ios", BUNDLE, None)
+    body = authed_client.get("/api/retention").get_json()
+    assert body["default"] == 4
+    assert body["retention"] == {"ios": {}, "android": {}}
+    assert json.loads((tmp_path / "retention.json").read_text())["default"] == 4
+
+
+@pytest.mark.parametrize("value", [-1, 101, 1.5, "2", "all", True, [2]])
+def test_malformed_default_is_refused(authed_client, value):
+    assert _set_default(authed_client, value).status_code == 400
+    assert authed_client.get("/api/retention").get_json()["default"] is None
+
+
+def test_default_applies_to_android_too(droid, tmp_path):
+    _seed_apks(tmp_path, NAS_HISTORY)
+    _set_default(droid, 1)
+    body = _publish_apk(droid, 200040, "0.4.0")
+    assert sorted(p["versionCode"] for p in body["pruned"]) == [10, 20]
+
+
+def test_apply_to_every_app_now(droid, tmp_path):
+    _seed_apks(tmp_path, NAS_HISTORY)
+    for version in ("1.1.0", "1.2.0"):
+        _publish_ipa(droid, version)
+    _publish_ipa(droid, "2.0", bundle="com.example.keep")
+    _publish_ipa(droid, "2.1", bundle="com.example.keep")
+    _set(droid, "ios", "com.example.keep", "all")
+    _set_default(droid, 1)
+
+    body = droid.post("/api/retention/apply-all").get_json()
+    assert body["success"] is True
+    assert {(p["platform"], p["id"]) for p in body["apps"]} == {("ios", BUNDLE), ("android", PACKAGE)}
+    assert _ios_versions(tmp_path) == ["1.2.0", "1.1.0"]
+    assert _ios_versions(tmp_path, "com.example.keep") == ["2.1", "2.0"]
+    assert _codes(tmp_path) == [20, 30, 100030, 200030]
+
+
+def test_apply_to_every_app_without_any_policy_removes_nothing(authed_client, tmp_path):
+    _publish_ipa(authed_client, "1.1.0")
+    body = authed_client.post("/api/retention/apply-all").get_json()
+    assert body["success"] is True and body["apps"] == []
+    assert _ios_versions(tmp_path) == ["1.1.0", "1.0.0"]
+
+
+def test_default_and_apply_all_need_an_admin_session_not_a_token(authed_client):
+    tok = _token(authed_client)["token"]
+    anon = _anon(authed_client)
+    for path, payload in (("/api/retention/default", {"keepPreviousVersions": 0}),
+                          ("/api/retention/apply-all", {})):
+        for headers in ({}, _bearer(tok)):
+            assert anon.post(path, json=payload, headers=headers).status_code == 401, (path, headers)
