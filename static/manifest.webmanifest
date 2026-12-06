@@ -1,7 +1,7 @@
 {
-  "name": "AltStore Source Manager",
-  "short_name": "Source Mgr",
-  "description": "Manage your self-hosted AltStore/Feather app source.",
+  "name": "Feather",
+  "short_name": "Feather",
+  "description": "Manage your self-hosted iOS source and Android repository.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

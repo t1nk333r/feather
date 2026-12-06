@@ -135,8 +135,8 @@ A branch is not done until CI is green on it.
 
 ## Using Feather from an agent
 
-A human creates an API token for you in the admin UI, in the *API tokens*
-section of the Source tab. You can use it in two ways.
+A human creates an API token for you in the admin UI, under *Settings*,
+*API tokens*. You can use it in two ways.
 
 - MCP is the preferred way for agents:
 
