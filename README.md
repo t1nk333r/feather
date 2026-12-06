@@ -40,6 +40,8 @@ Everything runs with Docker Compose. Android, Telegram and the cron importer are
 | F-Droid signing key | `data/fdroid/keystore.p12` | not served | stays local. **Back it up.** |
 | Importer config/state | `data/release-import/` | not served | stays local |
 | Version retention policies | `data/retention.json` | not served | stays local |
+| iOS icon sources (extracted or chosen) | `data/icon-sources.json` | not served | stays local |
+| Links between an app's iOS and Android builds | `data/app-links.json` | not served | stays local |
 | Operator pages | `data/site/<path>` (you put them there) | `/<path>`, when no route matches it | stays local |
 
 ---
@@ -210,6 +212,7 @@ Notifications post catalog events to a chat. `add_app`, `add_version`, `delete_a
 
 - **Health** scans the iOS catalog for missing IPAs and icons, corrupt IPA files, zero sizes, duplicate versions and non-public download URLs. It keeps 30 snapshots and can alert when the catalog changes between healthy and degraded.
 - **Catalog recovery** lists the last 20 `source.json` snapshots. You can preview a snapshot and restore it after typing a confirmation. The snapshots sit next to the catalog in `data/`, so they are not off-site backups, and they don't include the binaries.
+- **One app, two platforms.** The admin list shows an app's iOS and Android builds as one entry, with an iOS / Android switch in its dialog. Builds with the same ID pair on their own. When the IDs differ, open either build and use *Same app on Android* (or *on iOS*) to link them. The link only groups the admin list: phones still read their own catalog, and each build keeps its versions, icon and retention.
 - **Version retention** has a default for every app under **Settings**, *Old versions*, and an override in each app's dialog: use the default, keep every version, or keep a number. A number keeps the newest version and that many before it. Whenever an update arrives, the server deletes the older versions along with their IPA or APK files. All APKs that share a versionName count as one version, so an app's per-ABI APKs are kept or deleted together. A backport below the newest version prunes nothing. *Prune now* applies an app's policy without waiting for an update, and *Remove old versions from every app* does it for all of them. Retention is off until you set a default or a per-app number. `POST /api/retention/default` sets the default; an app's `keepPreviousVersions` may be `"all"` to ignore it, or `null` to follow it.
 - **Featured apps and news** lets you pick up to five featured apps and write news items in AltStore format.
 - **Certificate check** shows whether an uploaded `.p12` and `.mobileprovision` pair, when each expires and which devices they cover. It signs nothing and stores nothing.

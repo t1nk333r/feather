@@ -1421,6 +1421,69 @@ def set_icon_source(bundle_id, source):
         logging.warning(f"Could not record the icon source of {bundle_id}: {e}")
 
 
+# Pairs of one app's iOS and Android builds whose IDs differ, so the admin
+# list shows them as one entry. Apps with the same ID pair without a record.
+# The catalogs themselves stay separate: phones read only their own.
+_APP_LINKS_WRITE_LOCK = threading.Lock()
+
+
+def _app_links_path():
+    return os.path.join(DATA_DIR, "app-links.json")
+
+
+def load_app_links():
+    """[{"ios": bundle_id, "android": package}, ...]; never raises."""
+    try:
+        with open(_app_links_path(), 'r') as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        logging.error(f"Error loading app links: {str(e)}")
+        return []
+    links = raw.get("links") if isinstance(raw, dict) else None
+    return [{"ios": l["ios"], "android": l["android"]} for l in links or []
+            if isinstance(l, dict) and isinstance(l.get("ios"), str) and isinstance(l.get("android"), str)]
+
+
+def _write_app_links(mutate):
+    """Apply `mutate(links)` and replace the file atomically. Raises if the
+    write fails; returns mutate's result."""
+    with _APP_LINKS_WRITE_LOCK:
+        links = load_app_links()
+        result = mutate(links)
+        if result is False:
+            return result
+        path = _app_links_path()
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".app-links-", suffix=".json.tmp")
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump({"links": links}, f, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+        return result
+
+
+def _forget_app_links(platform, app_id):
+    """A deleted app leaves no link behind, so a re-added app starts unpaired."""
+    def mutate(links):
+        kept = [l for l in links if l[platform] != app_id]
+        if len(kept) == len(links):
+            return False
+        links[:] = kept
+    try:
+        _write_app_links(mutate)
+    except Exception as e:
+        logging.warning(f"Could not drop the links of {app_id}: {e}")
+
+
 def _would_be_newest(versions, version):
     """True if _insert_version would put `version` at versions[0]."""
     new = _version_key(version)
@@ -2322,6 +2385,7 @@ class SourceManager:
                     self.delete_icon_file(bundle_identifier)
                     _forget_retention("ios", bundle_identifier)
                     set_icon_source(bundle_identifier, None)
+                    _forget_app_links("ios", bundle_identifier)
                 return success, "App deleted successfully" if success else "Failed to save source after deletion"
             else:
                 return False, "App not found"
@@ -6037,6 +6101,80 @@ def apply_all_retention():
         return jsonify({"success": False, "error": "Failed to apply retention"}), 500
 
 
+@app.route('/api/app-links', methods=['GET'])
+@requires_auth
+def get_app_links():
+    return jsonify({"success": True, "links": load_app_links()})
+
+
+@app.route('/api/app-links', methods=['POST'])
+@requires_auth
+def link_apps():
+    """Pair an iOS app with its Android build when their IDs differ."""
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        ios, android = data.get('ios'), data.get('android')
+        if not isinstance(ios, str) or not ios.strip() or not isinstance(android, str) or not android.strip():
+            raise ValueError("ios and android are required")
+        ios, android = ios.strip(), android.strip()
+        if not ANDROID_PACKAGE_RE.match(android):
+            raise ValueError(f"Invalid package name: {android!r}")
+        if ios == android:
+            raise ValueError("Apps with the same ID on both platforms are paired already")
+        if source_manager.get_app(ios) is None:
+            return jsonify({"success": False, "error": f"{ios} is not in the iOS catalog"}), 404
+        if not android_repo.has_app(android):
+            return jsonify({"success": False, "error": f"{android} is not in the Android repo"}), 404
+        # An app with a same-ID partner is paired already.
+        if android_repo.has_app(ios) or source_manager.get_app(android) is not None:
+            return jsonify({"success": False, "error": "One of these apps is paired by ID already"}), 409
+
+        def mutate(links):
+            if any(l["ios"] == ios or l["android"] == android for l in links):
+                return "taken"
+            links.append({"ios": ios, "android": android})
+        if _write_app_links(mutate) == "taken":
+            return jsonify({"success": False,
+                            "error": "One of these apps is linked already; unlink it first"}), 409
+        return jsonify({"success": True, "ios": ios, "android": android,
+                        "message": f"{ios} and {android} show as one app"})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        logging.error(f"Error linking apps: {str(e)}")
+        return jsonify({"success": False, "error": "Failed to link the apps"}), 500
+
+
+@app.route('/api/app-links/delete', methods=['POST'])
+@requires_auth
+def unlink_apps():
+    """Split a linked pair back into two entries. Either side names it."""
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        side = next((p for p in ("ios", "android") if isinstance(data.get(p), str) and data[p].strip()), None)
+        if side is None:
+            raise ValueError("ios or android is required")
+        app_id = data[side].strip()
+
+        def mutate(links):
+            kept = [l for l in links if l[side] != app_id]
+            if len(kept) == len(links):
+                return False
+            links[:] = kept
+        if _write_app_links(mutate) is False:
+            return jsonify({"success": False, "error": f"{app_id} is not linked"}), 404
+        return jsonify({"success": True, "message": f"Unlinked {app_id}"})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        logging.error(f"Error unlinking apps: {str(e)}")
+        return jsonify({"success": False, "error": "Failed to unlink the apps"}), 500
+
+
 @app.route('/api/update-source', methods=['POST'])
 @requires_auth
 def update_source():
@@ -7827,6 +7965,7 @@ def android_delete_app():
         removed = android_repo.delete_app(package)
         if not removed:
             return jsonify({"success": False, "error": "App not found"}), 404
+        _forget_app_links("android", package)
         return jsonify({"success": True, "message": f"Deleted {package}"})
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400
