@@ -703,6 +703,7 @@
                 <nav class="settings-nav" aria-label="Settings">
                     <button type="button" data-section="source" class="active" onclick="switchSettings('source')">iOS source</button>
                     <button type="button" data-section="android-repo" onclick="switchSettings('android-repo')">Android repository</button>
+                    <button type="button" data-section="retention" onclick="switchSettings('retention')">Old versions</button>
                     <button type="button" data-section="tokens" onclick="switchSettings('tokens')">API tokens</button>
                     <button type="button" data-section="backups" onclick="switchSettings('backups')">Device backups</button>
                     <button type="button" data-section="maintenance" onclick="switchSettings('maintenance')">Maintenance</button>
@@ -831,6 +832,30 @@
                                 <button type="button" class="btn" onclick="saveAndroidRepoConfig()">Save</button>
                                 <button type="button" class="btn btn-secondary" onclick="requestAndroidUpdate()">Rebuild index</button>
                             </div>
+                        </div>
+                    </div>
+
+                    <!-- Old versions -->
+                    <div id="settings-retention" class="settings-section">
+                        <h2>Old versions</h2>
+                        <p>How many older versions each app keeps. When an update arrives, Feather deletes the versions past this number, with their IPA or APK files. An app's own setting in its dialog overrides this one.</p>
+                        <div class="panel">
+                            <label for="retentionDefaultKeepMode">For every app</label>
+                            <div class="retention-row">
+                                <select id="retentionDefaultKeepMode" aria-label="Default for old versions" style="width: auto;" onchange="syncKeepMode('retentionDefault')">
+                                    <option value="all">Keep every version</option>
+                                    <option value="number">Keep a number of them</option>
+                                </select>
+                                <input type="number" id="retentionDefaultKeepPrevious" aria-label="Previous versions every app keeps" min="0" max="100" step="1" placeholder="0">
+                                <button type="button" class="btn btn-sm" onclick="saveRetentionDefault(this)">Save</button>
+                            </div>
+                            <small class="field-hint">A number keeps the newest version plus that many before it. 0 keeps only the newest.</small>
+                        </div>
+                        <div class="panel">
+                            <h3>Remove old versions now</h3>
+                            <p>Each app is otherwise pruned on its next update. This prunes every app at once, by the default or its own setting. Deleted files cannot be restored.</p>
+                            <button type="button" class="btn btn-quiet" onclick="applyRetentionToAll(this)">Remove old versions from every app</button>
+                            <div id="retentionApplyResult" class="result-box"></div>
                         </div>
                     </div>
 
@@ -1121,13 +1146,18 @@
                         </div>
                         <button type="button" class="btn btn-secondary" id="addVersionBtn" onclick="addNewVersion(this)">Add version</button>
                     </details>
-                    <label for="editKeepPrevious" style="margin-top: 6px;">Keep previous versions</label>
+                    <label for="editKeepMode" style="margin-top: 6px;">Old versions</label>
                     <div class="retention-row">
-                        <input type="number" id="editKeepPrevious" min="0" max="100" step="1" placeholder="all">
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('ios', document.getElementById('editBundleId').value, document.getElementById('editKeepPrevious'), this)">Save</button>
+                        <select id="editKeepMode" aria-label="Old versions" style="width: auto;" onchange="syncKeepMode('edit')">
+                            <option value="default">Use the default</option>
+                            <option value="all">Keep every version</option>
+                            <option value="number">Keep a number of them</option>
+                        </select>
+                        <input type="number" id="editKeepPrevious" aria-label="Previous versions to keep" min="0" max="100" step="1" placeholder="0">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('ios', document.getElementById('editBundleId').value, 'edit', this)">Save</button>
                         <button type="button" class="btn btn-quiet btn-sm" onclick="applyRetention('ios', document.getElementById('editBundleId').value, this)">Prune now</button>
                     </div>
-                    <small class="field-hint">On each update, keep it and this many versions before it. Older versions and their IPAs are deleted. Blank keeps every version.</small>
+                    <small class="field-hint" id="editKeepHint"></small>
                 </div>
 
                 <div class="modal-footer">
@@ -1197,13 +1227,18 @@
             <div class="modal-section">
                 <h3>Versions</h3>
                 <div id="androidVersionsList"></div>
-                <label for="androidKeepPrevious" style="margin-top: 14px;">Keep previous versions</label>
-                <div class="retention-row">
-                    <input type="number" id="androidKeepPrevious" min="0" max="100" step="1" placeholder="all">
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('android', currentAndroidPackage, document.getElementById('androidKeepPrevious'), this)">Save</button>
-                    <button type="button" class="btn btn-quiet btn-sm" onclick="applyRetention('android', currentAndroidPackage, this)">Prune now</button>
-                </div>
-                <small class="field-hint">On each update, keep it and this many versions before it. All APKs of one version count as one. Blank keeps every version.</small>
+                <label for="androidKeepMode" style="margin-top: 6px;">Old versions</label>
+                    <div class="retention-row">
+                        <select id="androidKeepMode" aria-label="Old versions" style="width: auto;" onchange="syncKeepMode('android')">
+                            <option value="default">Use the default</option>
+                            <option value="all">Keep every version</option>
+                            <option value="number">Keep a number of them</option>
+                        </select>
+                        <input type="number" id="androidKeepPrevious" aria-label="Previous versions to keep" min="0" max="100" step="1" placeholder="0">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('android', currentAndroidPackage, 'android', this)">Save</button>
+                        <button type="button" class="btn btn-quiet btn-sm" onclick="applyRetention('android', currentAndroidPackage, this)">Prune now</button>
+                    </div>
+                    <small class="field-hint" id="androidKeepHint"></small>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-quiet spacer" onclick="deleteAndroidApp(currentAndroidPackage)">Delete app</button>
@@ -1316,6 +1351,7 @@
             'source': () => loadSourceInfo(),
             'android-repo': () => loadAndroidStatus(),
             'tokens': () => loadApiTokens(),
+            'retention': () => loadRetentionDefault(),
             'backups': () => loadDeviceBackups(),
         };
         let currentTab = 'apps';
@@ -2316,7 +2352,7 @@
         // server object and gains _platform and _id, so the dialogs and the
         // version, signer and retention data stay exactly what the API returned.
         let androidAppsCache = [];
-        let retentionCache = { ios: {}, android: {} };
+        let retentionCache = { ios: {}, android: {}, default: null };
         let currentAndroidPackage = null;
 
         function iconFallback(name) {
@@ -2481,7 +2517,8 @@
                 // Display versions
                 displayVersions(app.versions || []);
                 const retention = await fetchRetention();
-                document.getElementById('editKeepPrevious').value = retention.ios[app.bundleIdentifier] ?? '';
+                retentionCache = retention;
+                showAppRetention('edit', retention.ios[app.bundleIdentifier], retention);
                 
                 // Show modal
                 document.getElementById('editAppModal').style.display = 'block';
@@ -3074,7 +3111,7 @@
                 form.website.value = app.website || '';
                 form.sourceCode.value = app.sourceCode || '';
                 form.categories.value = (app.categories || []).join(', ');
-                document.getElementById('androidKeepPrevious').value = retentionCache.android[app.package] ?? '';
+                showAppRetention('android', retentionCache.android[app.package], retentionCache);
             }
             const versions = app.versions || [];
             document.getElementById('androidVersionsList').innerHTML = versions.length ? versions.map(v => {
@@ -3137,34 +3174,115 @@
             try {
                 const response = await fetch('/api/retention');
                 const result = await response.json();
-                if (result.success) return result.retention;
+                if (result.success) return { ...result.retention, default: result.default ?? null };
             } catch (error) {
                 console.error('Error loading retention policies:', error);
             }
-            return { ios: {}, android: {} };
+            return { ios: {}, android: {}, default: null };
         }
 
-        async function saveRetention(platform, id, input, button) {
-            const raw = input.value.trim();
-            const keep = raw === '' ? null : Number(raw);
-            if (keep !== null && !(Number.isInteger(keep) && keep >= 0 && keep <= 100)) {
-                showToast('Keep previous versions must be a whole number from 0 to 100, or blank to keep all', 'error');
-                return;
+        function describeKeep(n) {
+            if (n === null || n === undefined) return 'keeps every version';
+            return n === 0 ? 'keeps only the newest version' : `keeps the newest version and ${n} before it`;
+        }
+
+        // One control: a mode select (default / all / number) and a number
+        // input that shows only for "number". `prefix` names the pair.
+        function syncKeepMode(prefix) {
+            const number = document.getElementById(prefix + 'KeepPrevious');
+            number.style.display = document.getElementById(prefix + 'KeepMode').value === 'number' ? '' : 'none';
+        }
+
+        function showAppRetention(prefix, policy, retention) {
+            const mode = document.getElementById(prefix + 'KeepMode');
+            const number = document.getElementById(prefix + 'KeepPrevious');
+            mode.value = policy === 'all' ? 'all' : (Number.isInteger(policy) ? 'number' : 'default');
+            number.value = Number.isInteger(policy) ? policy : '';
+            mode.options[0].textContent = `Use the default (${describeKeep(retention.default)})`;
+            document.getElementById(prefix + 'KeepHint').textContent =
+                'On each update, Feather deletes the versions past this, with their files.';
+            syncKeepMode(prefix);
+        }
+
+        function readKeepMode(prefix) {
+            const mode = document.getElementById(prefix + 'KeepMode').value;
+            if (mode === 'default') return { ok: true, value: null };
+            if (mode === 'all') return { ok: true, value: 'all' };
+            const raw = document.getElementById(prefix + 'KeepPrevious').value.trim();
+            const n = Number(raw);
+            if (raw === '' || !(Number.isInteger(n) && n >= 0 && n <= 100)) {
+                showToast('Enter a whole number from 0 to 100', 'error');
+                return { ok: false };
             }
+            return { ok: true, value: n };
+        }
+
+        async function saveRetention(platform, id, prefix, button) {
+            const keep = readKeepMode(prefix);
+            if (!keep.ok) return;
             if (button) setButtonLoading(button, true);
             try {
                 const response = await fetch('/api/retention', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ platform, id, keepPreviousVersions: keep })
+                    body: JSON.stringify({ platform, id, keepPreviousVersions: keep.value })
                 });
                 const result = await response.json();
                 showToast(result.success ? result.message : (result.error || 'Failed to save the retention policy'),
                           result.success ? 'success' : 'error');
+                if (result.success) retentionCache = await fetchRetention();
             } catch (error) {
                 showToast('Error saving the retention policy: ' + error.message, 'error');
             } finally {
                 if (button) setButtonLoading(button, false);
+            }
+        }
+
+        async function loadRetentionDefault() {
+            const retention = await fetchRetention();
+            const n = retention.default;
+            document.getElementById('retentionDefaultKeepMode').value = n === null ? 'all' : 'number';
+            document.getElementById('retentionDefaultKeepPrevious').value = n === null ? '' : n;
+            syncKeepMode('retentionDefault');
+        }
+
+        async function saveRetentionDefault(button) {
+            const keep = readKeepMode('retentionDefault');
+            if (!keep.ok) return;
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/retention/default', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ keepPreviousVersions: keep.value === 'all' ? null : keep.value }),
+                });
+                const result = await response.json();
+                showToast(result.success ? result.message : (result.error || 'Could not save the default'),
+                          result.success ? 'success' : 'error');
+                if (result.success) retentionCache = await fetchRetention();
+            } catch (error) {
+                showToast('Could not save the default: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        async function applyRetentionToAll(button) {
+            if (!confirm('Remove old versions from every app now, by the default or each app\'s own setting? The deleted IPA and APK files cannot be restored.')) return;
+            const box = document.getElementById('retentionApplyResult');
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/retention/apply-all', { method: 'POST' });
+                const result = await response.json();
+                const rows = (result.apps || []).map(a =>
+                    `<li><code>${escapeHtml(a.id)}</code> (${a.platform === 'ios' ? 'iOS' : 'Android'}): ${escapeHtml(a.removed.join(', '))}</li>`).join('');
+                box.innerHTML = `<p style="color: var(--label);">${escapeHtml(result.message || result.error || '')}</p>` + (rows ? `<ul>${rows}</ul>` : '');
+                showToast(result.success ? result.message : (result.error || 'Could not remove old versions'),
+                          result.success ? 'success' : 'error');
+                loadApps();
+            } catch (error) {
+                showToast('Could not remove old versions: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
             }
         }
 

@@ -65,9 +65,9 @@ is safe.
 **`pruned` lists the versions that the app's retention policy deleted**
 because this upload became its newest version. An entry looks like
 `[{"version": "1.2"}]` for iOS and `[{"versionCode": 41, "versionName": "1.3"}]`
-for Android. `pruned` is `[]` unless an admin gave the app a policy, either
-with *Keep previous versions* in the admin UI or with `POST /api/retention`
-and a session. Tokens cannot set a policy. An upload that is not the newest
+for Android. `pruned` is `[]` unless an admin set a policy: a default for
+every app (*Settings*, *Old versions*, or `POST /api/retention/default`) or
+one for this app (its dialog, or `POST /api/retention`), with a session. Tokens cannot set a policy. An upload that is not the newest
 version, such as a backport, never prunes. On Android, all APKs that share a
 versionName count as one version, so retention keeps or removes per-ABI APKs
 together.
