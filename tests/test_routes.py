@@ -17,6 +17,7 @@ import re
 import threading
 
 import pytest
+from urllib.parse import urlparse
 
 
 # Obviously-fake credentials -- never a real password. Plan 010.
@@ -1880,7 +1881,7 @@ def test_add_app_icon_upload_sets_hosted_icon_url(authed_client):
     assert json.loads(resp.data)["success"] is True
 
     app_entry = json.loads(authed_client.get("/api/app/com.example.iconic").data)
-    assert app_entry["iconURL"].endswith("/icons/com.example.iconic/icon.png")
+    assert urlparse(app_entry["iconURL"]).path.endswith("/icons/com.example.iconic/icon.png")
 
 
 def test_add_app_existing_version_is_idempotent_before_storage(authed_client, monkeypatch):
@@ -2630,7 +2631,7 @@ def test_supplied_icon_url_is_not_replaced_by_the_ipa_icon(authed_client):
     assert _catalog_app(authed_client, "com.test.own")["iconURL"] == "https://example.com/mine.png"
 
 
-def test_add_version_fills_a_placeholder_icon_but_keeps_a_real_one(authed_client):
+def test_add_version_fills_a_placeholder_icon_and_follows_later_ipas(authed_client):
     import io
     assert _add_app(authed_client, "com.test.later", _minimal_ipa("com.test.later", "1.0")).status_code == 200
     assert "/icons/" not in (_catalog_app(authed_client, "com.test.later").get("iconURL") or "")
@@ -2646,7 +2647,10 @@ def test_add_version_fills_a_placeholder_icon_but_keeps_a_real_one(authed_client
         "ipaFile": (io.BytesIO(_ipa_with_icon("com.test.later", "3.0", (0, 0, 255))), "c.ipa")},
         content_type="multipart/form-data")
     assert resp.status_code == 200
-    assert _catalog_app(authed_client, "com.test.later")["iconURL"] == first
+    # The icon came from an IPA, so the newer IPA's icon replaces it under a
+    # new URL. tests/test_icon_refresh.py covers icons the operator chose.
+    later = _catalog_app(authed_client, "com.test.later")["iconURL"]
+    assert "/icons/com.test.later/" in later and later != first
 
 
 def test_backfill_extracts_icons_for_existing_iconless_apps(authed_client, tmp_path):

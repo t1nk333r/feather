@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 from botocore.exceptions import ClientError
+from urllib.parse import urlparse
 
 
 # Obviously-fake credentials -- never a real password. Plan 010: app.py now
@@ -499,7 +500,7 @@ def test_update_app_icon_replacement_removes_old_extension_after_success(garage_
     assert response.status_code == 200
     assert ("test-bucket", "icons/com.example.app/icon.webp") in garage_client.fake_client.objects
     assert ("test-bucket", "icons/com.example.app/icon.png") not in garage_client.fake_client.objects
-    assert app_module.source_manager.get_app("com.example.app")["iconURL"].endswith("icon.webp")
+    assert urlparse(app_module.source_manager.get_app("com.example.app")["iconURL"]).path.endswith("icon.webp")
 
 
 def test_failed_icon_upload_preserves_previous_object_and_catalog_url(garage_client):

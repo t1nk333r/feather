@@ -877,6 +877,15 @@ class LocalIconStorage:
     def exists(self, bundle_id, ext):
         return os.path.exists(self._path(bundle_id, ext))
 
+    def read(self, bundle_id, ext):
+        """The stored icon's bytes, or None if it is missing or too large."""
+        try:
+            with open(self._path(bundle_id, ext), "rb") as f:
+                data = f.read(_MAX_ICON_MEMBER_BYTES + 1)
+        except OSError:
+            return None
+        return data if len(data) <= _MAX_ICON_MEMBER_BYTES else None
+
     def selftest(self):
         """Write, read, then delete a probe file under ICON_FOLDER to
         confirm the mount is writable and readable (plan 050). Each
@@ -1039,6 +1048,17 @@ class GarageIconStorage:
                 return False
             logging.error(f"Error checking icon existence ({key}): {code}")
             return False
+
+    def read(self, bundle_id, ext):
+        """The stored icon's bytes, or None if it is missing or too large."""
+        key = self._key(bundle_id, ext)
+        try:
+            body = self._client.get_object(Bucket=GARAGE_BUCKET, Key=key)["Body"]
+            data = body.read(_MAX_ICON_MEMBER_BYTES + 1)
+        except Exception as e:
+            logging.warning(f"Could not read icon {key}: {e}")
+            return None
+        return data if len(data) <= _MAX_ICON_MEMBER_BYTES else None
 
     def selftest(self):
         """Write, read, then delete a dedicated probe object, never a
@@ -1293,6 +1313,103 @@ def _forget_retention(platform, app_id):
         logging.warning(f"Could not clear the retention policy of {app_id}: {e}")
 
 
+# Where each iOS app's hosted icon came from: "ipa" (Feather extracted it)
+# or "operator" (uploaded, downloaded from a URL the operator gave, or set in
+# the editor). Both kinds live at /icons/<bundle>/icon.<ext>, so without this
+# record a new version could never tell whether replacing the icon would
+# overwrite the operator's choice. Kept out of source.json, which is public.
+ICON_SOURCES = ("ipa", "operator")
+_ICON_SOURCES_WRITE_LOCK = threading.Lock()
+
+
+def _icon_sources_path():
+    return os.path.join(DATA_DIR, "icon-sources.json")
+
+
+def load_icon_sources():
+    """{bundle_id: "ipa" | "operator"}; never raises."""
+    try:
+        with open(_icon_sources_path(), 'r') as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logging.error(f"Error loading icon sources: {str(e)}")
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and v in ICON_SOURCES}
+
+
+def set_icon_source(bundle_id, source):
+    """Record where an app's icon came from; None forgets it. Never raises:
+    a lost record only means the next version works it out again."""
+    try:
+        with _ICON_SOURCES_WRITE_LOCK:
+            data = load_icon_sources()
+            if source is None:
+                if bundle_id not in data:
+                    return
+                del data[bundle_id]
+            elif data.get(bundle_id) == source:
+                return
+            else:
+                data[bundle_id] = source
+            path = _icon_sources_path()
+            directory = os.path.dirname(path) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".icon-sources-", suffix=".json.tmp")
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    json.dump(data, f, indent=2, sort_keys=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
+    except Exception as e:
+        logging.warning(f"Could not record the icon source of {bundle_id}: {e}")
+
+
+def _would_be_newest(versions, version):
+    """True if _insert_version would put `version` at versions[0]."""
+    new = _version_key(version)
+    if new is None or not versions or not isinstance(versions[0], dict):
+        return True
+    current = _version_key(versions[0].get("version"))
+    return current is None or current <= new
+
+
+def _content_version(src):
+    """Short SHA-256 of an icon's bytes for its URL (?v=...). Feather and
+    AltStore cache images by URL, so a replaced icon needs a new URL before
+    phones show it. `src` is a path or a FileStorage; its position is kept."""
+    digest = hashlib.sha256()
+    if isinstance(src, (str, os.PathLike)):
+        with open(src, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                digest.update(chunk)
+    else:
+        stream = getattr(src, "stream", src)
+        position = stream.tell()
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+        stream.seek(position)
+    return digest.hexdigest()[:12]
+
+
+def _same_icon(stored, extracted):
+    """Do two encoded icons show the same pixels? Compares decoded RGBA, so
+    re-encoding the same image still matches. Undecodable input never does."""
+    try:
+        a, b = _open_icon(stored).convert("RGBA"), _open_icon(extracted).convert("RGBA")
+        return a.size == b.size and a.tobytes() == b.tobytes()
+    except Exception:
+        return False
+
+
 def _pruned_note(labels):
     if not labels:
         return None
@@ -1300,6 +1417,7 @@ def _pruned_note(labels):
 
 
 class SourceManager:
+    stored_icon_version = None  # set by save_icon_file / download_icon_from_url
     """Manages the AltSource data and file operations"""
     
     def __init__(self, source_file):
@@ -1521,12 +1639,16 @@ class SourceManager:
         return path
     
     def save_icon_file(self, file, bundle_id):
-        """Save uploaded icon file and return its stored extension."""
+        """Save uploaded icon file and return its stored extension. Sets
+        self.stored_icon_version to the stored bytes' content version."""
+        self.stored_icon_version = None
         try:
             ext = file.filename.rsplit('.', 1)[1].lower() if '.' in file.filename else 'png'
             if ext not in ALLOWED_ICON_EXTENSIONS:
                 return None
+            version = _content_version(file)
             if icon_storage.put(file, bundle_id, ext):
+                self.stored_icon_version = version
                 logging.info(f"Saved icon file for {bundle_id} ({ext})")
                 return ext
             return None
@@ -1535,7 +1657,9 @@ class SourceManager:
             return None
     
     def download_icon_from_url(self, url, bundle_id):
-        """Download icon file from URL and store it through icon_storage"""
+        """Download icon file from URL and store it through icon_storage.
+        Sets self.stored_icon_version like save_icon_file."""
+        self.stored_icon_version = None
         filepath = None
         try:
             logging.info(f"Downloading icon from: {url}")
@@ -1577,7 +1701,9 @@ class SourceManager:
                         raise ValueError(f"Download exceeded size limit of {limit} bytes")
                     f.write(chunk)
 
+            version = _content_version(filepath)
             if icon_storage.put(filepath, bundle_id, ext):
+                self.stored_icon_version = version
                 logging.info(f"Downloaded icon file for {bundle_id} ({ext})")
                 return ext
             return None
@@ -1595,12 +1721,30 @@ class SourceManager:
         """Delete all icon variants for an app via the configured backend."""
         return icon_storage.delete(bundle_id)
     
-    def get_hosted_icon_url(self, bundle_id, ext, base_url=None):
-        """Build the stable app-owned icon URL."""
+    def get_hosted_icon_url(self, bundle_id, ext, base_url=None, version=None):
+        """Build the app-owned icon URL. `version` (a content hash) goes in
+        the query, so the path stays what serve_icon routes on."""
         path = f"/icons/{secure_filename(bundle_id)}/icon.{secure_filename(ext)}"
+        if version:
+            path += f"?v={version}"
         if base_url:
             return f"{base_url.rstrip('/')}{path}"
         return path
+
+    @staticmethod
+    def _hosted_icon_ext(app):
+        """The extension of the icon this server hosts for `app`, or None
+        when its iconURL points anywhere else."""
+        icon = (app or {}).get('iconURL') if isinstance(app, dict) else None
+        if not isinstance(icon, str):
+            return None
+        bundle = secure_filename(str(app.get('bundleIdentifier') or ''))
+        path = urlparse(icon.strip()).path
+        prefix = f"/icons/{bundle}/icon."
+        if not bundle or not path.startswith(prefix):
+            return None
+        ext = path[len(prefix):]
+        return ext if ext in ALLOWED_ICON_EXTENSIONS else None
     
     def initialize_source(self):
         """Initialize source.json, or replace untouched template artwork."""
@@ -1766,7 +1910,8 @@ class SourceManager:
             with open(path, "rb") as fh:
                 ext = self.save_icon_file(FileStorage(stream=fh, filename="icon.png"), bundle_id)
             if ext:
-                return self.get_hosted_icon_url(bundle_id, ext, base_url), ext
+                set_icon_source(bundle_id, "ipa")
+                return self.get_hosted_icon_url(bundle_id, ext, base_url, self.stored_icon_version), ext
             return None, None
         except Exception as e:
             logging.warning("could not store icon extracted from IPA for %s: %s", bundle_id, e)
@@ -1794,43 +1939,26 @@ class SourceManager:
         added, missing, found = 0, [], {}
         for bundle_id, version in targets:
             icon_path = None
-            tmp_ipa = None
             try:
-                if not bundle_id or not ipa_storage.exists(bundle_id, version):
-                    missing.append(bundle_id)
-                    continue
-                url = ipa_storage.public_url(bundle_id, version)
-                if url:
-                    fd, tmp_ipa = tempfile.mkstemp(dir=UPLOAD_FOLDER, suffix=".ipa")
-                    os.close(fd)
-                    with requests.get(url, stream=True, timeout=300) as resp:
-                        resp.raise_for_status()
-                        with open(tmp_ipa, "wb") as f:
-                            for chunk in resp.iter_content(1 << 20):
-                                f.write(chunk)
-                    source = tmp_ipa
-                else:
-                    source = self.get_ipa_path(bundle_id, version)
-                icon_path = _extract_ipa_icon(source)
+                icon_path = self._stored_ipa_icon(bundle_id, version) if bundle_id else None
                 if not icon_path:
                     missing.append(bundle_id)
                     continue
                 with open(icon_path, "rb") as fh:
                     ext = self.save_icon_file(FileStorage(stream=fh, filename="icon.png"), bundle_id)
                 if ext:
-                    found[bundle_id] = self.get_hosted_icon_url(bundle_id, ext, base_url)
+                    found[bundle_id] = self.get_hosted_icon_url(bundle_id, ext, base_url, self.stored_icon_version)
                 else:
                     missing.append(bundle_id)
             except Exception as e:
                 logging.warning("icon backfill failed for %s: %s", bundle_id, e)
                 missing.append(bundle_id)
             finally:
-                for path in (icon_path, tmp_ipa):
-                    if path and os.path.exists(path):
-                        try:
-                            os.remove(path)
-                        except OSError:
-                            pass
+                if icon_path and os.path.exists(icon_path):
+                    try:
+                        os.remove(icon_path)
+                    except OSError:
+                        pass
         if found:
             with self._lock:
                 source_data = self.load_source() or {}
@@ -1839,8 +1967,98 @@ class SourceManager:
                     if bid in found and not self._has_real_icon(app_entry):
                         app_entry['iconURL'] = found[bid]
                         added += 1
+                        set_icon_source(bid, "ipa")
                 self.save_source(source_data)
         return {"added": added, "missing": missing}
+
+    def _stored_ipa_icon(self, bundle_id, version):
+        """Extract the icon from a stored IPA (downloaded first when the
+        backend serves it remotely). Returns a temp PNG path the caller must
+        delete, or None. Raises only for a failed download."""
+        if not ipa_storage.exists(bundle_id, version):
+            return None
+        url = ipa_storage.public_url(bundle_id, version)
+        if not url:
+            return _extract_ipa_icon(self.get_ipa_path(bundle_id, version))
+        fd, tmp_ipa = tempfile.mkstemp(dir=UPLOAD_FOLDER, suffix=".ipa")
+        os.close(fd)
+        try:
+            with requests.get(url, stream=True, timeout=300) as resp:
+                resp.raise_for_status()
+                with open(tmp_ipa, "wb") as f:
+                    for chunk in resp.iter_content(1 << 20):
+                        f.write(chunk)
+            return _extract_ipa_icon(tmp_ipa)
+        finally:
+            try:
+                os.remove(tmp_ipa)
+            except OSError:
+                pass
+
+    def _icon_follows_ipa(self, app):
+        """Should a new version's IPA icon replace this app's icon? Yes when
+        Feather extracted the current one, no when the operator chose it.
+        An app from before icon-sources.json has no record: its icon counts
+        as extracted when it matches the icon in its newest stored IPA, and
+        the answer is recorded so the comparison runs once."""
+        bundle_id = app.get('bundleIdentifier')
+        source = load_icon_sources().get(bundle_id)
+        if source:
+            return source == "ipa"
+        ext = self._hosted_icon_ext(app)
+        if not ext:
+            return False   # the iconURL points elsewhere; the operator chose it
+        versions = [v for v in app.get('versions') or [] if isinstance(v, dict) and v.get('version')]
+        if not versions:
+            return False
+        icon_path = None
+        try:
+            icon_path = self._stored_ipa_icon(bundle_id, versions[0]['version'])
+            if not icon_path:
+                return False   # nothing to compare yet; a later version decides
+            stored = icon_storage.read(bundle_id, ext)
+            with open(icon_path, "rb") as f:
+                extracted = f.read()
+            # A missing stored icon has nothing worth keeping.
+            follows = stored is None or _same_icon(stored, extracted)
+        except Exception as e:
+            logging.warning("could not compare the icon of %s with its IPA: %s", bundle_id, e)
+            return False
+        finally:
+            if icon_path and os.path.exists(icon_path):
+                try:
+                    os.remove(icon_path)
+                except OSError:
+                    pass
+        set_icon_source(bundle_id, "ipa" if follows else "operator")
+        return follows
+
+    def icon_from_ipa(self, bundle_id, base_url=None):
+        """Replace an app's icon with the one in its newest stored IPA, and
+        let later versions keep it current. The operator's way back after
+        uploading an icon, or when the automatic check guessed wrong."""
+        with self._lock:
+            app_entry = self.get_app(bundle_id)
+            if not app_entry:
+                return None, "App not found"
+            versions = [v for v in app_entry.get('versions') or [] if isinstance(v, dict) and v.get('version')]
+            if not versions:
+                return False, "The app has no version to take an icon from"
+            icon_path = self._stored_ipa_icon(bundle_id, versions[0]['version'])
+            if not icon_path:
+                return False, f"No icon found in the stored IPA of version {versions[0]['version']}"
+            self.extracted_icon = icon_path
+            icon_url, ext = self._store_extracted_icon(bundle_id, base_url)
+            if not icon_url:
+                return False, "Failed to store the icon"
+            source_data = self.load_source()
+            for entry in (source_data or {}).get('apps', []):
+                if isinstance(entry, dict) and entry.get('bundleIdentifier') == bundle_id:
+                    entry['iconURL'] = icon_url
+            if not source_data or not self.save_source(source_data):
+                return False, "Failed to save source data"
+            icon_storage.cleanup_variants(bundle_id, ext)
+            return True, "Icon taken from the newest IPA"
 
     def add_app_manual(self, data, ipa_file=None, download_from_url=False, icon_file=None, download_icon_from_url=False, base_url=None):
         """Add app manually with provided data"""
@@ -1895,7 +2113,10 @@ class SourceManager:
             # An icon the uploader supplied always wins over one extracted
             # from the IPA, for new and existing apps alike.
             if existing_app is not None:
-                self._icon_wanted = not self._has_real_icon(existing_app) and not icon_supplied
+                self._icon_wanted = not icon_supplied and (
+                    not self._has_real_icon(existing_app)
+                    or (_would_be_newest(existing_app.get('versions') or [], version)
+                        and self._icon_follows_ipa(existing_app)))
             else:
                 self._icon_wanted = not icon_supplied
 
@@ -1932,7 +2153,7 @@ class SourceManager:
                 # Upload icon file
                 stored_icon_ext = self.save_icon_file(icon_file, bundle_id)
                 if stored_icon_ext:
-                    icon_url = user_icon_url = self.get_hosted_icon_url(bundle_id, stored_icon_ext, base_url)
+                    icon_url = user_icon_url = self.get_hosted_icon_url(bundle_id, stored_icon_ext, base_url, self.stored_icon_version)
                 else:
                     if stored_ipa:
                         self.delete_ipa_file(bundle_id, version)   # no orphan IPA without a catalog entry
@@ -1941,7 +2162,7 @@ class SourceManager:
                 # Download icon from URL
                 stored_icon_ext = self.download_icon_from_url(icon_url, bundle_id)
                 if stored_icon_ext:
-                    icon_url = user_icon_url = self.get_hosted_icon_url(bundle_id, stored_icon_ext, base_url)
+                    icon_url = user_icon_url = self.get_hosted_icon_url(bundle_id, stored_icon_ext, base_url, self.stored_icon_version)
                 else:
                     if stored_ipa:
                         self.delete_ipa_file(bundle_id, version)   # no orphan IPA without a catalog entry
@@ -2006,6 +2227,8 @@ class SourceManager:
             if self.save_source(source_data):
                 if stored_icon_ext:
                     icon_storage.cleanup_variants(bundle_id, stored_icon_ext)
+                if icon_supplied:
+                    set_icon_source(bundle_id, "operator")
                 return True, " ".join(filter(None, ["App added successfully", getattr(self, "ipa_warning", None)]))
             return False, "Failed to save source data"
 
@@ -2050,6 +2273,7 @@ class SourceManager:
                             self.delete_ipa_file(bundle_identifier, version.get('version', ''))
                     self.delete_icon_file(bundle_identifier)
                     _forget_retention("ios", bundle_identifier)
+                    set_icon_source(bundle_identifier, None)
                 return success, "App deleted successfully" if success else "Failed to save source after deletion"
             else:
                 return False, "App not found"
@@ -2149,7 +2373,7 @@ class SourceManager:
                 # Upload icon file
                 stored_icon_ext = self.save_icon_file(icon_file, bundle_identifier)
                 if stored_icon_ext:
-                    icon_url = self.get_hosted_icon_url(bundle_identifier, stored_icon_ext, base_url)
+                    icon_url = self.get_hosted_icon_url(bundle_identifier, stored_icon_ext, base_url, self.stored_icon_version)
                     app['iconURL'] = icon_url
                     icon_updated = True
                 else:
@@ -2158,7 +2382,7 @@ class SourceManager:
                 # Download icon from URL
                 stored_icon_ext = self.download_icon_from_url(icon_url, bundle_identifier)
                 if stored_icon_ext:
-                    icon_url = self.get_hosted_icon_url(bundle_identifier, stored_icon_ext, base_url)
+                    icon_url = self.get_hosted_icon_url(bundle_identifier, stored_icon_ext, base_url, self.stored_icon_version)
                     app['iconURL'] = icon_url
                     icon_updated = True
                 else:
@@ -2172,6 +2396,8 @@ class SourceManager:
             success = self.save_source(source_data)
             if success and stored_icon_ext:
                 icon_storage.cleanup_variants(bundle_identifier, stored_icon_ext)
+            if success and icon_updated:
+                set_icon_source(bundle_identifier, "operator")
             return success, "App updated successfully" if success else "Failed to update app"
     
     def add_version(self, bundle_identifier, version_data, ipa_file=None, download_from_url=False, base_url=None):
@@ -2230,7 +2456,10 @@ class SourceManager:
             if not (ipa_file and allowed_file(ipa_file.filename)) and not _is_http_url(download_url):
                 return False, "An IPA file or an http(s) download URL is required"
             file_size = version_data.get('size', 0)
-            self._icon_wanted = not self._has_real_icon(app)
+            # An older backport never replaces the icon of a newer version.
+            had_icon = self._has_real_icon(app)
+            self._icon_wanted = not had_icon or (
+                _would_be_newest(app['versions'], version) and self._icon_follows_ipa(app))
         
             # Handle the IPA file: upload, download, or use the URL
             if ipa_file and allowed_file(ipa_file.filename):
@@ -2265,7 +2494,7 @@ class SourceManager:
         
             position = _insert_version(app['versions'], new_version)
             app['addedDate'] = dates['feather_date']
-            auto_icon_url, _ = self._store_extracted_icon(bundle_identifier, base_url)
+            auto_icon_url, auto_icon_ext = self._store_extracted_icon(bundle_identifier, base_url)
             if auto_icon_url:
                 app['iconURL'] = auto_icon_url
             _declare_permissions(app, self.ipa_inspection)
@@ -2278,6 +2507,9 @@ class SourceManager:
             success = self.save_source(source_data)
             if not success:
                 return False, "Failed to add version"
+            if auto_icon_url:
+                # A legacy icon may have another extension; it is now unused.
+                icon_storage.cleanup_variants(bundle_identifier, auto_icon_ext)
             self.pruned_versions = self._delete_pruned_ipas(bundle_identifier, dropped)
             return True, " ".join(filter(None, ["Version added successfully", getattr(self, 'ipa_warning', None),
                                                 _pruned_note(self.pruned_versions)]))
@@ -6349,6 +6581,28 @@ def backfill_icons():
     except Exception as e:
         logging.error(f"Error backfilling icons: {str(e)}")
         return jsonify({"success": False, "error": "Icon backfill failed"}), 400
+
+
+@app.route('/api/icons/from-ipa', methods=['POST'])
+@requires_auth
+def icon_from_ipa():
+    """Replace an iOS app's icon with the one in its newest IPA; later
+    versions then keep it current. Admin only: it overrides an icon the
+    operator chose."""
+    try:
+        bundle_id = ((request.get_json(silent=True) or {}).get('bundleIdentifier') or '').strip()
+        if not bundle_id:
+            return jsonify({"success": False, "error": "bundleIdentifier is required"}), 400
+        ok, message = source_manager.icon_from_ipa(bundle_id, base_url=resolve_base_url())
+        if ok is None:
+            return jsonify({"success": False, "error": message}), 404
+        if not ok:
+            return jsonify({"success": False, "error": message}), 400
+        return jsonify({"success": True, "message": message,
+                        "iconURL": (source_manager.get_app(bundle_id) or {}).get('iconURL')})
+    except Exception as e:
+        logging.error(f"Error taking icon from IPA: {str(e)}")
+        return jsonify({"success": False, "error": "Could not take the icon from the IPA"}), 500
 
 
 @app.route('/api/reconcile-icons', methods=['POST'])
