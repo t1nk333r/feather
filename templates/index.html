@@ -312,6 +312,15 @@
         .badge.accent { background: var(--accent-tint); color: var(--accent-text); }
         .badge.warn { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning-text); }
         .badge.bad { background: var(--danger-tint); color: var(--danger-text); }
+        .seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 999px; }
+        .seg button {
+            border: none; background: none; cursor: pointer; border-radius: 999px;
+            padding: 5px 14px; font: inherit; font-size: 13px; font-weight: 550; color: var(--label-secondary);
+        }
+        .seg button:hover { color: var(--label); }
+        .seg button.active { background: var(--accent-tint); color: var(--accent-text); }
+        .platform-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -6px 0 16px; }
+        .platform-bar .muted { font-size: 13px; }
         .badge.good { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success-text); }
         @media (max-width: 600px) { .app-row-meta .version-text { display: none; } }
 
@@ -703,6 +712,7 @@
                 <nav class="settings-nav" aria-label="Settings">
                     <button type="button" data-section="source" class="active" onclick="switchSettings('source')">iOS source</button>
                     <button type="button" data-section="android-repo" onclick="switchSettings('android-repo')">Android repository</button>
+                    <button type="button" data-section="retention" onclick="switchSettings('retention')">Old versions</button>
                     <button type="button" data-section="tokens" onclick="switchSettings('tokens')">API tokens</button>
                     <button type="button" data-section="backups" onclick="switchSettings('backups')">Device backups</button>
                     <button type="button" data-section="maintenance" onclick="switchSettings('maintenance')">Maintenance</button>
@@ -831,6 +841,30 @@
                                 <button type="button" class="btn" onclick="saveAndroidRepoConfig()">Save</button>
                                 <button type="button" class="btn btn-secondary" onclick="requestAndroidUpdate()">Rebuild index</button>
                             </div>
+                        </div>
+                    </div>
+
+                    <!-- Old versions -->
+                    <div id="settings-retention" class="settings-section">
+                        <h2>Old versions</h2>
+                        <p>How many older versions each app keeps. When an update arrives, Feather deletes the versions past this number, with their IPA or APK files. An app's own setting in its dialog overrides this one.</p>
+                        <div class="panel">
+                            <label for="retentionDefaultKeepMode">For every app</label>
+                            <div class="retention-row">
+                                <select id="retentionDefaultKeepMode" aria-label="Default for old versions" style="width: auto;" onchange="syncKeepMode('retentionDefault')">
+                                    <option value="all">Keep every version</option>
+                                    <option value="number">Keep a number of them</option>
+                                </select>
+                                <input type="number" id="retentionDefaultKeepPrevious" aria-label="Previous versions every app keeps" min="0" max="100" step="1" placeholder="0">
+                                <button type="button" class="btn btn-sm" onclick="saveRetentionDefault(this)">Save</button>
+                            </div>
+                            <small class="field-hint">A number keeps the newest version plus that many before it. 0 keeps only the newest.</small>
+                        </div>
+                        <div class="panel">
+                            <h3>Remove old versions now</h3>
+                            <p>Each app is otherwise pruned on its next update. This prunes every app at once, by the default or its own setting. Deleted files cannot be restored.</p>
+                            <button type="button" class="btn btn-quiet" onclick="applyRetentionToAll(this)">Remove old versions from every app</button>
+                            <div id="retentionApplyResult" class="result-box"></div>
                         </div>
                     </div>
 
@@ -1058,6 +1092,7 @@
                 </div>
                 <button class="close" aria-label="Close" onclick="closeEditModal()">&times;</button>
             </div>
+            <div id="editPlatformBar"></div>
             <form id="editAppForm">
                 <input type="hidden" id="editBundleId" name="bundleIdentifier">
                 <div class="grid-2">
@@ -1121,13 +1156,18 @@
                         </div>
                         <button type="button" class="btn btn-secondary" id="addVersionBtn" onclick="addNewVersion(this)">Add version</button>
                     </details>
-                    <label for="editKeepPrevious" style="margin-top: 6px;">Keep previous versions</label>
+                    <label for="editKeepMode" style="margin-top: 6px;">Old versions</label>
                     <div class="retention-row">
-                        <input type="number" id="editKeepPrevious" min="0" max="100" step="1" placeholder="all">
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('ios', document.getElementById('editBundleId').value, document.getElementById('editKeepPrevious'), this)">Save</button>
+                        <select id="editKeepMode" aria-label="Old versions" style="width: auto;" onchange="syncKeepMode('edit')">
+                            <option value="default">Use the default</option>
+                            <option value="all">Keep every version</option>
+                            <option value="number">Keep a number of them</option>
+                        </select>
+                        <input type="number" id="editKeepPrevious" aria-label="Previous versions to keep" min="0" max="100" step="1" placeholder="0">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('ios', document.getElementById('editBundleId').value, 'edit', this)">Save</button>
                         <button type="button" class="btn btn-quiet btn-sm" onclick="applyRetention('ios', document.getElementById('editBundleId').value, this)">Prune now</button>
                     </div>
-                    <small class="field-hint">On each update, keep it and this many versions before it. Older versions and their IPAs are deleted. Blank keeps every version.</small>
+                    <small class="field-hint" id="editKeepHint"></small>
                 </div>
 
                 <div class="modal-footer">
@@ -1150,6 +1190,7 @@
                 </div>
                 <button class="close" aria-label="Close" onclick="closeAndroidModal()">&times;</button>
             </div>
+            <div id="androidPlatformBar"></div>
             <div id="androidAppWarning"></div>
             <form id="androidDetailsForm">
                 <div class="grid-2">
@@ -1197,13 +1238,18 @@
             <div class="modal-section">
                 <h3>Versions</h3>
                 <div id="androidVersionsList"></div>
-                <label for="androidKeepPrevious" style="margin-top: 14px;">Keep previous versions</label>
-                <div class="retention-row">
-                    <input type="number" id="androidKeepPrevious" min="0" max="100" step="1" placeholder="all">
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('android', currentAndroidPackage, document.getElementById('androidKeepPrevious'), this)">Save</button>
-                    <button type="button" class="btn btn-quiet btn-sm" onclick="applyRetention('android', currentAndroidPackage, this)">Prune now</button>
-                </div>
-                <small class="field-hint">On each update, keep it and this many versions before it. All APKs of one version count as one. Blank keeps every version.</small>
+                <label for="androidKeepMode" style="margin-top: 6px;">Old versions</label>
+                    <div class="retention-row">
+                        <select id="androidKeepMode" aria-label="Old versions" style="width: auto;" onchange="syncKeepMode('android')">
+                            <option value="default">Use the default</option>
+                            <option value="all">Keep every version</option>
+                            <option value="number">Keep a number of them</option>
+                        </select>
+                        <input type="number" id="androidKeepPrevious" aria-label="Previous versions to keep" min="0" max="100" step="1" placeholder="0">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="saveRetention('android', currentAndroidPackage, 'android', this)">Save</button>
+                        <button type="button" class="btn btn-quiet btn-sm" onclick="applyRetention('android', currentAndroidPackage, this)">Prune now</button>
+                    </div>
+                    <small class="field-hint" id="androidKeepHint"></small>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-quiet spacer" onclick="deleteAndroidApp(currentAndroidPackage)">Delete app</button>
@@ -1316,6 +1362,7 @@
             'source': () => loadSourceInfo(),
             'android-repo': () => loadAndroidStatus(),
             'tokens': () => loadApiTokens(),
+            'retention': () => loadRetentionDefault(),
             'backups': () => loadDeviceBackups(),
         };
         let currentTab = 'apps';
@@ -2312,11 +2359,11 @@
             }
         }
 
-        // The Apps tab lists iOS and Android apps together. Each entry keeps its
-        // server object and gains _platform and _id, so the dialogs and the
-        // version, signer and retention data stay exactly what the API returned.
+        // The Apps tab lists iOS and Android apps together. Entries (see
+        // buildEntries) hold the server objects untouched, so the dialogs and
+        // the version, signer and retention data stay what the API returned.
         let androidAppsCache = [];
-        let retentionCache = { ios: {}, android: {} };
+        let retentionCache = { ios: {}, android: {}, default: null };
         let currentAndroidPackage = null;
 
         function iconFallback(name) {
@@ -2329,19 +2376,19 @@
             if (!allApps.length) appsList.innerHTML = '<p class="empty">Loading apps...</p>';
             try {
                 // Android is optional. A server without the sidecar still lists iOS apps.
-                const [iosResponse, androidResponse, retention] = await Promise.all([
+                const [iosResponse, androidResponse, retention, linksResponse] = await Promise.all([
                     fetch('/api/apps'),
                     fetch('/api/android/apps').catch(() => null),
                     fetchRetention(),
+                    fetch('/api/app-links').catch(() => null),
                 ]);
                 const ios = await iosResponse.json();
                 const android = androidResponse && androidResponse.ok ? await androidResponse.json() : [];
                 androidAppsCache = Array.isArray(android) ? android : [];
                 retentionCache = retention;
-                allApps = [
-                    ...(Array.isArray(ios) ? ios : []).map(app => ({ ...app, _platform: 'ios', _id: app.bundleIdentifier })),
-                    ...androidAppsCache.map(app => ({ ...app, _platform: 'android', _id: app.package })),
-                ];
+                const links = linksResponse && linksResponse.ok ? ((await linksResponse.json()).links || []) : [];
+                iosAppsCache = Array.isArray(ios) ? ios : [];
+                allApps = buildEntries(iosAppsCache, androidAppsCache, links);
                 filterApps();
                 refreshAndroidModal();
             } catch (error) {
@@ -2352,38 +2399,74 @@
             loadAndroidBanner();
         }
 
-        function renderAppRow(app) {
-            if (app._platform === 'android') {
-                const latest = (app.versions || [])[0] || {};
-                const version = latest.versionName || (latest.versionCode != null ? String(latest.versionCode) : '');
-                const flags = (app.mixed_signers ? '<span class="badge bad">Signers differ</span>' : '')
-                    + (app.pending ? '<span class="badge warn">Pending</span>' : '');
-                return `
-                    <button type="button" class="app-row" data-arg="${escapeHtml(app.package)}" onclick="openAndroidApp(this.dataset.arg)">
-                        <img src="${escapeHtml(app.icon || '/static/icon.svg')}" alt="" class="app-icon" onerror="this.onerror=null; this.src='/static/icon.svg'">
-                        <div class="app-row-main">
-                            <h3>${escapeHtml(app.name || app.package)}</h3>
-                            <p>${escapeHtml(app.package)}${app.authorName ? ' · ' + escapeHtml(app.authorName) : ''}</p>
-                        </div>
-                        <div class="app-row-meta">
-                            ${flags}
-                            <span class="version-text">${escapeHtml(version)}</span>
-                            <span class="badge">Android</span>
-                        </div>
-                    </button>`;
+        // One entry per app: its iOS build, its Android build, or both. Builds
+        // pair when they share an ID, or through a link the operator made
+        // (data/app-links.json) when the IDs differ.
+        let iosAppsCache = [];
+
+        function buildEntries(ios, android, links) {
+            const androidById = new Map(android.map(a => [a.package, a]));
+            const paired = new Set();
+            const entries = ios.map(app => {
+                let partner = androidById.get(app.bundleIdentifier) || null;
+                let linked = false;
+                if (!partner) {
+                    const link = links.find(l => l.ios === app.bundleIdentifier);
+                    if (link && androidById.has(link.android)) {
+                        partner = androidById.get(link.android);
+                        linked = true;
+                    }
+                }
+                if (partner) paired.add(partner.package);
+                return { ios: app, android: partner, linked };
+            });
+            android.filter(a => !paired.has(a.package)).forEach(a => entries.push({ ios: null, android: a, linked: false }));
+            return entries;
+        }
+
+        function entryFor(platform, id) {
+            return allApps.find(e => platform === 'ios' ? e.ios && e.ios.bundleIdentifier === id : e.android && e.android.package === id);
+        }
+
+        function entryName(e) {
+            return (e.ios && e.ios.name) || (e.android && (e.android.name || e.android.package)) || '';
+        }
+
+        function renderAppRow(entry) {
+            const ios = entry.ios, droid = entry.android;
+            const ids = [ios && ios.bundleIdentifier, droid && droid.package].filter((v, i, all) => v && all.indexOf(v) === i);
+            const developer = (ios && ios.developerName) || (droid && droid.authorName) || '';
+            const flags = (droid && droid.mixed_signers ? '<span class="badge bad">Signers differ</span>' : '')
+                + (droid && droid.pending ? '<span class="badge warn">Pending</span>' : '');
+            let iconHtml;
+            if (ios) {
+                const app = ios;
+                const svgFallback = iconFallback(app.name);
+                iconHtml = `<img src="${escapeHtml(app.iconURL || svgFallback)}" alt="" class="app-icon" data-fallback="${escapeHtml(svgFallback)}" onerror="this.onerror=null; this.src=this.dataset.fallback">`;
+            } else {
+                iconHtml = `<img src="${escapeHtml(droid.icon || '/static/icon.svg')}" alt="" class="app-icon" onerror="this.onerror=null; this.src='/static/icon.svg'">`;
             }
-            const svgFallback = iconFallback(app.name);
+            let versions = '';
+            if (ios) {
+                const app = ios;
+                versions += `<span class="version-text">${escapeHtml(app.versions?.[0]?.version || 'N/A')}</span><span class="badge accent">iOS</span>`;
+            }
+            if (droid) {
+                const latest = (droid.versions || [])[0] || {};
+                const v = latest.versionName || (latest.versionCode != null ? String(latest.versionCode) : '');
+                versions += `<span class="version-text">${escapeHtml(v)}</span><span class="badge">Android</span>`;
+            }
+            const open = ios
+                ? `data-arg="${escapeHtml(ios.bundleIdentifier)}" onclick="editApp(this.dataset.arg)"`
+                : `data-arg="${escapeHtml(droid.package)}" onclick="openAndroidApp(this.dataset.arg)"`;
             return `
-                <button type="button" class="app-row" data-arg="${escapeHtml(app.bundleIdentifier)}" onclick="editApp(this.dataset.arg)">
-                    <img src="${escapeHtml(app.iconURL || svgFallback)}" alt="" class="app-icon" data-fallback="${escapeHtml(svgFallback)}" onerror="this.onerror=null; this.src=this.dataset.fallback">
+                <button type="button" class="app-row" ${open}>
+                    ${iconHtml}
                     <div class="app-row-main">
-                        <h3>${escapeHtml(app.name)}</h3>
-                        <p>${escapeHtml(app.bundleIdentifier)}${app.developerName ? ' · ' + escapeHtml(app.developerName) : ''}</p>
+                        <h3>${escapeHtml(entryName(entry))}</h3>
+                        <p>${ids.map(escapeHtml).join(' · ')}${developer ? ' · ' + escapeHtml(developer) : ''}</p>
                     </div>
-                    <div class="app-row-meta">
-                        <span class="version-text">${escapeHtml(app.versions?.[0]?.version || 'N/A')}</span>
-                        <span class="badge accent">iOS</span>
-                    </div>
+                    <div class="app-row-meta">${flags}${versions}</div>
                 </button>`;
         }
 
@@ -2403,17 +2486,104 @@
             const platform = document.getElementById('filterPlatform')?.value || '';
             const sortBy = document.getElementById('sortBy')?.value || 'name';
 
-            let filtered = allApps.filter(app => !platform || app._platform === platform);
+            let filtered = allApps.filter(e => !platform || e[platform]);
             if (searchTerm) {
-                filtered = filtered.filter(app =>
-                    [app.name, app._id, app.developerName, app.authorName]
+                filtered = filtered.filter(e =>
+                    [e.ios && e.ios.name, e.ios && e.ios.bundleIdentifier, e.ios && e.ios.developerName,
+                     e.android && e.android.name, e.android && e.android.package, e.android && e.android.authorName]
                         .some(value => (value || '').toLowerCase().includes(searchTerm)));
             }
             filtered.sort((a, b) => sortBy === 'date'
-                // Android entries carry no added date, so they sort after dated iOS apps.
-                ? (b.addedDate || '').localeCompare(a.addedDate || '')
-                : (a.name || a._id || '').localeCompare(b.name || b._id || ''));
+                // Only iOS builds carry an added date, so Android-only apps sort last.
+                ? ((b.ios && b.ios.addedDate) || '').localeCompare((a.ios && a.ios.addedDate) || '')
+                : entryName(a).localeCompare(entryName(b)));
             renderApps(filtered);
+        }
+
+        // The bar under a dialog's header: an iOS / Android switch when the
+        // app has a build on both, or a picker that links it to the other
+        // platform's build when it does not.
+        function renderPlatformBar(platform, id) {
+            const bar = document.getElementById(platform === 'ios' ? 'editPlatformBar' : 'androidPlatformBar');
+            const entry = entryFor(platform, id);
+            if (!entry) { bar.innerHTML = ''; return; }
+            const other = platform === 'ios' ? 'android' : 'ios';
+            const otherLabel = other === 'ios' ? 'iOS' : 'Android';
+            if (entry.ios && entry.android) {
+                const iosId = entry.ios.bundleIdentifier, pkg = entry.android.package;
+                bar.innerHTML = `<div class="platform-bar">
+                    <div class="seg" role="group" aria-label="Platform">
+                        <button type="button" class="${platform === 'ios' ? 'active' : ''}" aria-pressed="${platform === 'ios'}" data-id="${escapeHtml(iosId)}" onclick="switchPlatform('ios', this.dataset.id)">iOS</button>
+                        <button type="button" class="${platform === 'android' ? 'active' : ''}" aria-pressed="${platform === 'android'}" data-id="${escapeHtml(pkg)}" onclick="switchPlatform('android', this.dataset.id)">Android</button>
+                    </div>
+                    ${entry.linked
+                        ? `<span class="muted">Linked with <code>${escapeHtml(platform === 'ios' ? pkg : iosId)}</code></span>
+                           <button type="button" class="btn btn-quiet btn-sm" data-id="${escapeHtml(iosId)}" onclick="unlinkApps(this.dataset.id, this)">Unlink</button>`
+                        : '<span class="muted">Same ID on both platforms</span>'}
+                </div>`;
+                return;
+            }
+            // Candidates: the other platform's builds that have no partner yet,
+            // the ones with the same name first.
+            const name = entryName(entry).trim().toLowerCase();
+            const candidates = allApps.filter(e => e[other] && !e[platform]).map(e => e[other])
+                .map(a => ({ id: other === 'ios' ? a.bundleIdentifier : a.package, name: a.name || '' }))
+                .sort((a, b) => (b.name.trim().toLowerCase() === name) - (a.name.trim().toLowerCase() === name) || a.name.localeCompare(b.name));
+            if (!candidates.length) { bar.innerHTML = ''; return; }
+            bar.innerHTML = `<details class="more" style="margin-top: -6px;">
+                <summary>Same app on ${otherLabel}</summary>
+                <div class="retention-row">
+                    <select id="${platform}LinkTarget" aria-label="${otherLabel} build of this app" style="width: auto; max-width: 100%;">
+                        ${candidates.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name ? `${c.name} (${c.id})` : c.id)}</option>`).join('')}
+                    </select>
+                    <button type="button" class="btn btn-secondary btn-sm" data-platform="${platform}" data-id="${escapeHtml(id)}" onclick="linkApps(this.dataset.platform, this.dataset.id, this)">Link</button>
+                </div>
+                <small class="field-hint">The list then shows both builds as one app. Each platform keeps its own catalog, versions and icon.</small>
+            </details>`;
+        }
+
+        function switchPlatform(platform, id) {
+            const showing = document.getElementById('editAppModal').style.display === 'block' ? 'ios' : 'android';
+            if (platform === showing) return;
+            if (platform === 'ios') { closeAndroidModal(); editApp(id); }
+            else { closeEditModal(); openAndroidApp(id); }
+        }
+
+        async function linkApps(platform, id, button) {
+            const target = document.getElementById(platform + 'LinkTarget').value;
+            const body = platform === 'ios' ? { ios: id, android: target } : { ios: target, android: id };
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/app-links', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+                });
+                const result = await response.json();
+                showToast(result.success ? result.message : (result.error || 'Could not link the apps'), result.success ? 'success' : 'error');
+                if (result.success) { await loadApps(); renderPlatformBar(platform, id); }
+            } catch (error) {
+                showToast('Could not link the apps: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        async function unlinkApps(iosId, button) {
+            const platform = document.getElementById('editAppModal').style.display === 'block' ? 'ios' : 'android';
+            const entry = entryFor('ios', iosId);
+            const id = platform === 'ios' ? iosId : entry && entry.android && entry.android.package;
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/app-links/delete', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ios: iosId }),
+                });
+                const result = await response.json();
+                showToast(result.success ? result.message : (result.error || 'Could not unlink the apps'), result.success ? 'success' : 'error');
+                if (result.success) { await loadApps(); renderPlatformBar(platform, id); }
+            } catch (error) {
+                showToast('Could not unlink the apps: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
         }
 
         function escapeHtml(unsafe) {
@@ -2481,9 +2651,11 @@
                 // Display versions
                 displayVersions(app.versions || []);
                 const retention = await fetchRetention();
-                document.getElementById('editKeepPrevious').value = retention.ios[app.bundleIdentifier] ?? '';
+                retentionCache = retention;
+                showAppRetention('edit', retention.ios[app.bundleIdentifier], retention);
                 
                 // Show modal
+                renderPlatformBar('ios', app.bundleIdentifier);
                 document.getElementById('editAppModal').style.display = 'block';
                 if (focusVersion) {
                     setTimeout(() => {
@@ -3053,6 +3225,7 @@
             if (!app) return;
             currentAndroidPackage = pkg;
             renderAndroidModal(app, true);
+            renderPlatformBar('android', pkg);
             document.getElementById('androidAppModal').style.display = 'block';
         }
 
@@ -3074,7 +3247,7 @@
                 form.website.value = app.website || '';
                 form.sourceCode.value = app.sourceCode || '';
                 form.categories.value = (app.categories || []).join(', ');
-                document.getElementById('androidKeepPrevious').value = retentionCache.android[app.package] ?? '';
+                showAppRetention('android', retentionCache.android[app.package], retentionCache);
             }
             const versions = app.versions || [];
             document.getElementById('androidVersionsList').innerHTML = versions.length ? versions.map(v => {
@@ -3137,34 +3310,115 @@
             try {
                 const response = await fetch('/api/retention');
                 const result = await response.json();
-                if (result.success) return result.retention;
+                if (result.success) return { ...result.retention, default: result.default ?? null };
             } catch (error) {
                 console.error('Error loading retention policies:', error);
             }
-            return { ios: {}, android: {} };
+            return { ios: {}, android: {}, default: null };
         }
 
-        async function saveRetention(platform, id, input, button) {
-            const raw = input.value.trim();
-            const keep = raw === '' ? null : Number(raw);
-            if (keep !== null && !(Number.isInteger(keep) && keep >= 0 && keep <= 100)) {
-                showToast('Keep previous versions must be a whole number from 0 to 100, or blank to keep all', 'error');
-                return;
+        function describeKeep(n) {
+            if (n === null || n === undefined) return 'keeps every version';
+            return n === 0 ? 'keeps only the newest version' : `keeps the newest version and ${n} before it`;
+        }
+
+        // One control: a mode select (default / all / number) and a number
+        // input that shows only for "number". `prefix` names the pair.
+        function syncKeepMode(prefix) {
+            const number = document.getElementById(prefix + 'KeepPrevious');
+            number.style.display = document.getElementById(prefix + 'KeepMode').value === 'number' ? '' : 'none';
+        }
+
+        function showAppRetention(prefix, policy, retention) {
+            const mode = document.getElementById(prefix + 'KeepMode');
+            const number = document.getElementById(prefix + 'KeepPrevious');
+            mode.value = policy === 'all' ? 'all' : (Number.isInteger(policy) ? 'number' : 'default');
+            number.value = Number.isInteger(policy) ? policy : '';
+            mode.options[0].textContent = `Use the default (${describeKeep(retention.default)})`;
+            document.getElementById(prefix + 'KeepHint').textContent =
+                'On each update, Feather deletes the versions past this, with their files.';
+            syncKeepMode(prefix);
+        }
+
+        function readKeepMode(prefix) {
+            const mode = document.getElementById(prefix + 'KeepMode').value;
+            if (mode === 'default') return { ok: true, value: null };
+            if (mode === 'all') return { ok: true, value: 'all' };
+            const raw = document.getElementById(prefix + 'KeepPrevious').value.trim();
+            const n = Number(raw);
+            if (raw === '' || !(Number.isInteger(n) && n >= 0 && n <= 100)) {
+                showToast('Enter a whole number from 0 to 100', 'error');
+                return { ok: false };
             }
+            return { ok: true, value: n };
+        }
+
+        async function saveRetention(platform, id, prefix, button) {
+            const keep = readKeepMode(prefix);
+            if (!keep.ok) return;
             if (button) setButtonLoading(button, true);
             try {
                 const response = await fetch('/api/retention', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ platform, id, keepPreviousVersions: keep })
+                    body: JSON.stringify({ platform, id, keepPreviousVersions: keep.value })
                 });
                 const result = await response.json();
                 showToast(result.success ? result.message : (result.error || 'Failed to save the retention policy'),
                           result.success ? 'success' : 'error');
+                if (result.success) retentionCache = await fetchRetention();
             } catch (error) {
                 showToast('Error saving the retention policy: ' + error.message, 'error');
             } finally {
                 if (button) setButtonLoading(button, false);
+            }
+        }
+
+        async function loadRetentionDefault() {
+            const retention = await fetchRetention();
+            const n = retention.default;
+            document.getElementById('retentionDefaultKeepMode').value = n === null ? 'all' : 'number';
+            document.getElementById('retentionDefaultKeepPrevious').value = n === null ? '' : n;
+            syncKeepMode('retentionDefault');
+        }
+
+        async function saveRetentionDefault(button) {
+            const keep = readKeepMode('retentionDefault');
+            if (!keep.ok) return;
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/retention/default', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ keepPreviousVersions: keep.value === 'all' ? null : keep.value }),
+                });
+                const result = await response.json();
+                showToast(result.success ? result.message : (result.error || 'Could not save the default'),
+                          result.success ? 'success' : 'error');
+                if (result.success) retentionCache = await fetchRetention();
+            } catch (error) {
+                showToast('Could not save the default: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        async function applyRetentionToAll(button) {
+            if (!confirm('Remove old versions from every app now, by the default or each app\'s own setting? The deleted IPA and APK files cannot be restored.')) return;
+            const box = document.getElementById('retentionApplyResult');
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/retention/apply-all', { method: 'POST' });
+                const result = await response.json();
+                const rows = (result.apps || []).map(a =>
+                    `<li><code>${escapeHtml(a.id)}</code> (${a.platform === 'ios' ? 'iOS' : 'Android'}): ${escapeHtml(a.removed.join(', '))}</li>`).join('');
+                box.innerHTML = `<p style="color: var(--label);">${escapeHtml(result.message || result.error || '')}</p>` + (rows ? `<ul>${rows}</ul>` : '');
+                showToast(result.success ? result.message : (result.error || 'Could not remove old versions'),
+                          result.success ? 'success' : 'error');
+                loadApps();
+            } catch (error) {
+                showToast('Could not remove old versions: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
             }
         }
 
