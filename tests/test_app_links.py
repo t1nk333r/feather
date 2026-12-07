@@ -112,3 +112,16 @@ def test_links_need_an_admin_session_not_a_token(authed_client, tmp_path):
         for headers in ({}, _bearer(tok)):
             resp = getattr(anon, method)(path, json=payload, headers=headers)
             assert resp.status_code == 401, (method, path, headers, resp.status_code)
+
+
+def test_a_link_to_an_app_removed_some_other_way_does_not_block_a_new_one(authed_client, tmp_path):
+    # A source.json restore or a hand-removed APK drops an app without the
+    # delete route, so its link stays in the file. The survivor must still be
+    # linkable, because the list shows no pair it could unlink.
+    _android_app(tmp_path)
+    _android_app(tmp_path, "org.example.other")
+    assert _link(authed_client).status_code == 200
+    (tmp_path / "fdroid" / "metadata" / f"{PKG}.yml").unlink()
+    resp = _link(authed_client, android="org.example.other")
+    assert resp.status_code == 200, resp.get_json()
+    assert _links(authed_client) == [{"ios": IOS, "android": "org.example.other"}]

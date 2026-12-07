@@ -6131,7 +6131,14 @@ def link_apps():
         if android_repo.has_app(ios) or source_manager.get_app(android) is not None:
             return jsonify({"success": False, "error": "One of these apps is paired by ID already"}), 409
 
+        # A restore or a hand-removed APK can drop an app without the delete
+        # route, leaving its link behind. The list shows no pair to unlink,
+        # so a link to a missing app must not block a new one.
+        stale = [l for l in load_app_links()
+                 if source_manager.get_app(l["ios"]) is None or not android_repo.has_app(l["android"])]
+
         def mutate(links):
+            links[:] = [l for l in links if l not in stale]
             if any(l["ios"] == ios or l["android"] == android for l in links):
                 return "taken"
             links.append({"ios": ios, "android": android})
