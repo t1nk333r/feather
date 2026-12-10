@@ -37,7 +37,7 @@ CI (`.github/workflows/ci.yml`) does the following:
 
 1. Runs the tests on Python 3.11, the version the image ships, and on 3.14.
 2. Checks that the `requests` pin matches `Dockerfile.bot`.
-3. Builds and smoke-tests all three images.
+3. Builds and smoke-tests all four images.
 4. Pushes the images to GHCR, only from `main`.
 
 A branch is not done until CI is green on it.
@@ -52,6 +52,7 @@ A branch is not done until CI is green on it.
 | `scripts/ipa_inspection.py`, `scripts/apk_inspection.py` | Artifact validators and icon extraction, shared by the app and the importers |
 | `scripts/release_source_ingest.py` | GitHub/GitLab release importer, used by the cron container and by in-app import |
 | `scripts/telegram_bot_ingest.py` | Telegram ingest worker (`Dockerfile.bot`) |
+| `scripts/telegram_reader.py`, `scripts/telegram_channel_source.py` | Telegram channel auto-import (plan 092). The reader is the only process that holds the operator's Telegram session (`Dockerfile.telegram`, profile `telegram-user`). The source module is the app side: link parsing, file selection and the reader client. It never imports Telethon. |
 | `scripts/fdroid_index_loop.sh` | F-Droid sidecar loop (`Dockerfile.fdroid`) |
 | `scripts/feather_mcp.py` | MCP server for agents. It is a client, uses only the standard library, and no image ships it. |
 | `scripts/certificate_inspection.py` | Inspector for a `.p12` and `.mobileprovision` pair. It never signs anything. |

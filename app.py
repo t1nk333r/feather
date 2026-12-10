@@ -8,6 +8,7 @@ import shutil
 import logging
 import qrcode
 import io
+import base64
 import requests
 import tempfile
 import hashlib
@@ -38,6 +39,7 @@ _SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import release_source_ingest as release_ingest
+import telegram_channel_source as tg_source
 from apk_inspection import inspect_apk, ApkInspectionError, extract_apk_icon
 from ipa_inspection import inspect_ipa, InspectionError as IpaInspectionError
 from ipa_inspection import MAX_ENTITLEMENT_KEYS as IPA_MAX_ENTITLEMENT_KEYS, MAX_PRIVACY_KEYS as IPA_MAX_PRIVACY_KEYS
@@ -58,7 +60,8 @@ def _redact_secret(text):
     # TELEGRAM_BOT_TOKEN is part of every Bot API URL, so a failed notify()
     # logged it (requests puts the URL in its exception text).
     for name in ("ADMIN_PASSWORD", "SECRET_KEY", "GARAGE_S3_SECRET_ACCESS_KEY", "GARAGE_S3_ACCESS_KEY_ID",
-                 "GITHUB_TOKEN", "GITLAB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_HASH"):
+                 "GITHUB_TOKEN", "GITLAB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_HASH",
+                 "TELEGRAM_READER_TOKEN"):
         val = os.environ.get(name)
         if val and len(val) >= 4 and val in s:
             s = s.replace(val, "***REDACTED***")
@@ -196,6 +199,12 @@ DEVICE_BACKUPS = _env("DEVICE_BACKUPS", "false").strip().lower() in ("1", "true"
 DEVICE_BACKUP_MAX_BYTES = int(_env("DEVICE_BACKUP_MAX_BYTES", 256 * 1024 * 1024))
 DEVICE_BACKUP_KEEP = max(1, int(_env("DEVICE_BACKUP_KEEP", "30")))
 DEVICE_BACKUP_MAX_DEVICES = max(1, int(_env("DEVICE_BACKUP_MAX_DEVICES", "20")))
+# Telegram channels as an auto-import source (plan 092). Off by default. The
+# operator's Telegram session lives only in the telegram-reader sidecar; the
+# app reaches it over the compose network with a shared token.
+TELEGRAM_CHANNEL_IMPORT = _env("TELEGRAM_CHANNEL_IMPORT", "false").strip().lower() in ("1", "true", "yes", "on")
+TELEGRAM_READER_URL = _env("TELEGRAM_READER_URL", "http://telegram-reader:8090").rstrip("/")
+TELEGRAM_READER_TOKEN = _env("TELEGRAM_READER_TOKEN", "")
 GARAGE_S3_ENDPOINT = _env("GARAGE_S3_ENDPOINT")
 GARAGE_S3_REGION = _env("GARAGE_S3_REGION", "garage")
 GARAGE_S3_ACCESS_KEY_ID = _env("GARAGE_S3_ACCESS_KEY_ID")
@@ -4769,14 +4778,25 @@ def _validate_auto_import_job(raw):
         raise ValueError("id is required")
 
     provider = (raw.get('provider') or '').strip().lower()
-    if provider not in ('github', 'gitlab'):
-        raise ValueError("provider must be 'github' or 'gitlab'")
+    if provider == 'telegram':
+        if not TELEGRAM_CHANNEL_IMPORT:
+            raise ValueError("Telegram channel import is turned off (TELEGRAM_CHANNEL_IMPORT)")
+    elif provider not in ('github', 'gitlab'):
+        raise ValueError("provider must be 'github', 'gitlab' or 'telegram'")
 
-    project = _normalize_repo_project(raw.get('project') or '')
-    if not project:
-        raise ValueError("project is required")
-    if provider == 'github' and not release_ingest._GITHUB_PROJECT_RE.match(project):
-        raise ValueError("GitHub repository must be owner/repo, e.g. RyanYuuki/AnymeX")
+    telegram_fields = {}
+    if provider == 'telegram':
+        # The channel is resolved by the sidecar when the job is set up, so
+        # validation stays offline: the job stores the numeric channel id
+        # and keeps `project` only as the label shown in lists and history.
+        telegram_fields = _validate_telegram_job_fields(raw)
+        project = (raw.get('project') or '').strip()[:100] or f"c/{telegram_fields['channelId']}"
+    else:
+        project = _normalize_repo_project(raw.get('project') or '')
+        if not project:
+            raise ValueError("project is required")
+        if provider == 'github' and not release_ingest._GITHUB_PROJECT_RE.match(project):
+            raise ValueError("GitHub repository must be owner/repo, e.g. RyanYuuki/AnymeX")
 
     bundle_id = (raw.get('bundleIdentifier') or '').strip() or None
     package = (raw.get('package') or '').strip() or None
@@ -4809,6 +4829,8 @@ def _validate_auto_import_job(raw):
     if not isinstance(hosts_in, list):
         raise ValueError("allowedDownloadHosts must be a list of hostnames")
     hosts = [h.strip().lower() for h in hosts_in if isinstance(h, str) and h.strip()]
+    if provider == 'telegram':
+        hosts = []  # files come from the sidecar, never from a URL
     if provider == 'gitlab' and not hosts:
         raise ValueError("GitLab imports require at least one allowed download host")
 
@@ -4834,10 +4856,36 @@ def _validate_auto_import_job(raw):
         "developerName": developer_name,
         "allowedDownloadHosts": hosts,
         "enabled": bool(raw.get('enabled', True)),
+        **telegram_fields,
     }
 
 
-def _run_auto_import_ios_candidate(job_obj, job, base_url, session_req, tokens, candidate, run_started):
+def _validate_telegram_job_fields(raw):
+    def whole(name, low, high, required=False, default=None):
+        value = raw.get(name)
+        if value is None or value == '':
+            if required:
+                raise ValueError(f"{name} is required for a Telegram job. Pick the channel again.")
+            return default
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a whole number")
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a whole number")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be between {low} and {high}")
+        return value
+
+    return {
+        "channelId": whole('channelId', 1, tg_source.CHANNEL_ID_MAX, required=True),
+        "topicId": whole('topicId', 1, 2 ** 31 - 1),
+        "scanLimit": whole('scanLimit', 1, tg_source.SCAN_LIMIT_MAX, default=tg_source.SCAN_LIMIT_DEFAULT),
+    }
+
+
+def _run_auto_import_ios_candidate(job_obj, job, base_url, session_req, tokens, candidate, run_started,
+                                   download=None):
     """Download, validate, and publish one selected iOS candidate. Never
     raises. It always returns a per-platform result dict and appends its own
     import-history record. It behaves like the pre-084 single-candidate code
@@ -4852,7 +4900,9 @@ def _run_auto_import_ios_candidate(job_obj, job, base_url, session_req, tokens, 
     try:
         fd, tmp_path = tempfile.mkstemp(dir=UPLOAD_FOLDER, suffix=".ipa")
         os.close(fd)
-        _downloaded, digest = release_ingest.stream_download(
+        # `download` lets a provider other than GitHub/GitLab (plan 092's
+        # Telegram reader) supply the bytes; everything after it is shared.
+        _downloaded, digest = (download or release_ingest.stream_download)(
             session_req, candidate, job_obj, tmp_path, tokens,
             release_ingest.DEFAULT_TIMEOUT, release_ingest.DEFAULT_MAX_BYTES,
         )
@@ -4954,7 +5004,7 @@ def _run_auto_import_ios_candidate(job_obj, job, base_url, session_req, tokens, 
             else:
                 result = {"status": "error", "message": message}
     except Exception as e:
-        result = {"status": "error", "message": str(e)}
+        result = {"status": "error", "message": str(e), "stage": stage}
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -4978,7 +5028,8 @@ def _run_auto_import_ios_candidate(job_obj, job, base_url, session_req, tokens, 
     return result
 
 
-def _run_auto_import_android_candidate(job_obj, job, session_req, tokens, candidate, run_started):
+def _run_auto_import_android_candidate(job_obj, job, session_req, tokens, candidate, run_started,
+                                       download=None):
     """Download, validate, and publish one selected Android candidate through
     the same in-process android_repo.add_apk pair /api/android/add-apk uses,
     never a second HTTP hop through that route. Never raises. It always
@@ -4995,7 +5046,9 @@ def _run_auto_import_android_candidate(job_obj, job, session_req, tokens, candid
     try:
         fd, tmp_path = tempfile.mkstemp(dir=UPLOAD_FOLDER, suffix=".apk")
         os.close(fd)
-        _downloaded, digest = release_ingest.stream_download(
+        # `download` lets a provider other than GitHub/GitLab (plan 092's
+        # Telegram reader) supply the bytes; everything after it is shared.
+        _downloaded, digest = (download or release_ingest.stream_download)(
             session_req, candidate, job_obj, tmp_path, tokens,
             release_ingest.DEFAULT_TIMEOUT, release_ingest.DEFAULT_MAX_BYTES,
         )
@@ -5037,7 +5090,7 @@ def _run_auto_import_android_candidate(job_obj, job, session_req, tokens, candid
                 "preflight": preflight,
             }
     except Exception as e:
-        result = {"status": "error", "message": str(e)}
+        result = {"status": "error", "message": str(e), "stage": stage}
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -5135,6 +5188,9 @@ def _run_auto_import_job(job, base_url, session_req, tokens):
         developer_name=job.get('developerName') or None,
     )
 
+    if (job.get('provider') or '') == 'telegram':
+        return _run_telegram_import_job(job, job_obj, base_url, session_req, tokens, run_started)
+
     try:
         candidates = release_ingest.select_candidate(job_obj, session_req, tokens, timeout=30)
     except Exception as e:
@@ -5158,6 +5214,121 @@ def _run_auto_import_job(job, base_url, session_req, tokens):
                 job_obj, job, session_req, tokens, candidate, run_started)
 
     result = _summarize_auto_import_platforms(platforms)
+    _persist_auto_import_job_result(job, result)
+    return result
+
+
+def _telegram_reader():
+    return tg_source.ReaderClient(TELEGRAM_READER_URL, TELEGRAM_READER_TOKEN)
+
+
+def _telegram_outcome(result):
+    """How a handled document is remembered, or None to try it again next
+    run. A file the inspector refused stays refused, so a broken 300 MB post
+    is not downloaded every few hours; a network or storage failure is
+    retried."""
+    status = (result or {}).get("status")
+    if status in ("published", "skipped"):
+        return status
+    if status == "error" and result.get("stage") == "preflight":
+        return "rejected"
+    return None
+
+
+def _persist_telegram_state(job, state):
+    def stamp(data):
+        for stored in data.get('jobs', []):
+            if stored.get('id') == job.get('id') and stored.get('channelId') == job.get('channelId'):
+                stored['telegram'] = state
+                break
+    try:
+        mutate_auto_import(stamp)
+    except Exception:
+        logging.exception("Failed to persist Telegram state for job %s", job.get('id'))
+
+
+def _run_telegram_import_job(job, job_obj, base_url, session_req, tokens, run_started):
+    """Plan 092: one auto-import run of a Telegram channel job.
+
+    The sidecar lists the channel's recent documents; select_candidates
+    picks the newest match per platform; the shared iOS and Android runners
+    then download (from the sidecar), inspect and publish exactly as for a
+    GitHub asset. Identity and version still come from the binary."""
+    def fail(message):
+        result = {"status": "error", "message": message, "platforms": {}}
+        append_import_record({
+            "trigger": "auto", "jobId": job.get('id'), "provider": "telegram",
+            "project": job.get('project'), "status": "error", "stage": "selection",
+            "durationMs": int((time.monotonic() - run_started) * 1000), "message": message,
+        })
+        _persist_auto_import_job_result(job, result)
+        return result
+
+    if not TELEGRAM_CHANNEL_IMPORT:
+        return fail("Telegram channel import is turned off (TELEGRAM_CHANNEL_IMPORT)")
+    reader = _telegram_reader()
+    channel_id = job.get('channelId')
+    try:
+        listing = reader.documents(channel_id, job.get('topicId'),
+                                   job.get('scanLimit') or tg_source.SCAN_LIMIT_DEFAULT)
+    except tg_source.ReaderError as e:
+        return fail(str(e))
+    channel = listing.get('channel') or {}
+    if channel.get('noforwards'):
+        # The owner has said the files are not to be passed on, and Feather
+        # republishes them on public routes.
+        return fail(f"{channel.get('title') or job.get('project')} has content protection on, "
+                    "so Feather does not import its files.")
+
+    documents = listing.get('documents') or []
+    max_bytes = release_ingest.DEFAULT_MAX_BYTES
+    state = job.get('telegram') or {}
+    candidates, oversize = tg_source.select_candidates(job_obj, documents, state.get('seen'), max_bytes)
+    platforms = {}
+
+    for candidate in oversize:
+        message = (f"{candidate.asset_name} is {candidate.declared_size} bytes, over the "
+                   f"{max_bytes}-byte limit, so it was not downloaded")
+        append_import_record({
+            "trigger": "auto", "jobId": job.get('id'), "status": "error", "stage": "download",
+            "durationMs": int((time.monotonic() - run_started) * 1000), "message": message,
+            **_candidate_history_fields(candidate),
+        })
+        platforms[candidate.platform] = {"status": "error", "message": message}
+        state = tg_source.record_seen(state, candidate, "rejected")
+
+    def download(_session, candidate, _job, dest_path, _tokens, timeout, limit, progress_cb=None):
+        return reader.download(channel_id, candidate, dest_path, limit, timeout)
+
+    for candidate in candidates:
+        if candidate.platform == "ios":
+            outcome = _run_auto_import_ios_candidate(
+                job_obj, job, base_url, session_req, tokens, candidate, run_started, download=download)
+        else:
+            outcome = _run_auto_import_android_candidate(
+                job_obj, job, session_req, tokens, candidate, run_started, download=download)
+        platforms[candidate.platform] = outcome
+        remembered = _telegram_outcome(outcome)
+        if remembered:
+            state = tg_source.record_seen(state, candidate, remembered)
+        if remembered in ("published", "skipped"):
+            # Which app this job feeds, read from the binary. A later run
+            # with nothing new has no per-platform result, and the Apps tab
+            # still needs to match the job to its app.
+            preflight = outcome.get("preflight") or {}
+            app_id = (preflight.get("catalogBundleIdentifier") or preflight.get("bundleIdentifier")
+                      if candidate.platform == "ios" else outcome.get("package") or preflight.get("package"))
+            if app_id:
+                state = dict(state, ids=dict(state.get("ids") or {}, **{candidate.platform: app_id}))
+
+    _persist_telegram_state(job, state)
+    if platforms:
+        result = _summarize_auto_import_platforms(platforms)
+    elif tg_source.has_match(job_obj, documents):
+        result = {"status": "skipped", "message": "No new file since the last run", "platforms": {}}
+    else:
+        result = {"status": "error", "platforms": {},
+                  "message": f"None of the last {len(documents)} files in the channel matches {job_obj.asset_glob}"}
     _persist_auto_import_job_result(job, result)
     return result
 
@@ -5807,8 +5978,14 @@ def auto_import_upsert_job():
         existing_idx = next((i for i, stored in enumerate(jobs) if stored.get('id') == job['id']), None)
         stored_job = dict(job)
         if existing_idx is not None:
-            stored_job['lastRunAt'] = jobs[existing_idx].get('lastRunAt')
-            stored_job['lastResult'] = jobs[existing_idx].get('lastResult')
+            previous = jobs[existing_idx]
+            stored_job['lastRunAt'] = previous.get('lastRunAt')
+            stored_job['lastResult'] = previous.get('lastResult')
+            # The runner owns a Telegram job's seen-documents state; keep it
+            # unless the job now points at a different channel.
+            if (stored_job.get('provider') == 'telegram' and previous.get('telegram')
+                    and previous.get('channelId') == stored_job.get('channelId')):
+                stored_job['telegram'] = previous['telegram']
             jobs[existing_idx] = stored_job
         else:
             stored_job['lastRunAt'] = None
@@ -5861,6 +6038,147 @@ def auto_import_run():
             return jsonify({"status": "done", "results": results})
     finally:
         _auto_import_run_lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Telegram account for channel imports (plan 092). Admin session only: a
+# publish or backup token never reaches these, because the session behind
+# them is the operator's whole Telegram account. Every route answers 404
+# while TELEGRAM_CHANNEL_IMPORT is off. The app only relays to the
+# telegram-reader sidecar; it never holds the session itself.
+# ---------------------------------------------------------------------------
+
+def requires_telegram_import(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not TELEGRAM_CHANNEL_IMPORT:
+            return jsonify({"success": False, "error": "Telegram channel import is turned off"}), 404
+        return f(*args, **kwargs)
+    return wrapper
+
+
+# Sidecar error codes to HTTP statuses. Never 401: the admin UI treats a 401
+# as "your Feather session expired" and shows the sign-in dialog.
+_TELEGRAM_ERROR_STATUS = {"unreachable": 502, "flood": 429, "not_member": 404, "not_found": 404}
+
+
+def _telegram_error(e):
+    body = {"success": False, "error": str(e), "code": e.code}
+    if e.retry_after:
+        body["retryAfter"] = e.retry_after
+    return jsonify(body), _TELEGRAM_ERROR_STATUS.get(e.code, 400)
+
+
+def _telegram_relay(method, path, body=None, transform=None):
+    if not TELEGRAM_READER_TOKEN:
+        return jsonify({"success": False, "error": "TELEGRAM_READER_TOKEN is not set", "code": "config"}), 503
+    try:
+        data = _telegram_reader().call(method, path, body)
+    except tg_source.ReaderError as e:
+        return _telegram_error(e)
+    return jsonify(transform(data) if transform else data)
+
+
+def _json_body_required():
+    # A JSON content type cannot be sent by a cross-site form, which matters
+    # because these routes sign Feather in to a Telegram account.
+    if not request.is_json:
+        return jsonify({"success": False, "error": "Send JSON"}), 415
+    return None
+
+
+def _qr_transform(data):
+    """Draw the sidecar's tg://login URL as a PNG data URI. The URL itself
+    is not passed on: the browser needs only the picture to show."""
+    url = data.pop("url", None)
+    if url:
+        img = qrcode.make(url, box_size=8, border=2)
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        data["qrImage"] = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    return data
+
+
+@app.route('/api/telegram/status')
+@requires_telegram_import
+@requires_auth
+def telegram_status():
+    if not TELEGRAM_READER_TOKEN:
+        return jsonify({"success": True, "enabled": True, "reachable": False,
+                        "error": "TELEGRAM_READER_TOKEN is not set"})
+    try:
+        data = _telegram_reader().call("GET", "/status")
+    except tg_source.ReaderError as e:
+        return jsonify({"success": True, "enabled": True, "reachable": False, "error": str(e)})
+    data.update({"enabled": True, "reachable": True})
+    return jsonify(data)
+
+
+@app.route('/api/telegram/login/qr', methods=['GET', 'POST'])
+@requires_telegram_import
+@requires_auth
+def telegram_login_qr():
+    if request.method == 'POST':
+        refused = _json_body_required()
+        if refused:
+            return refused
+        return _telegram_relay("POST", "/login/qr", {}, transform=_qr_transform)
+    return _telegram_relay("GET", "/login/qr", transform=_qr_transform)
+
+
+@app.route('/api/telegram/login/<step>', methods=['POST'])
+@requires_telegram_import
+@requires_auth
+def telegram_login_step(step):
+    field = {"phone": "phone", "code": "code", "password": "password"}.get(step)
+    if field is None:
+        return jsonify({"success": False, "error": "Unknown login step"}), 404
+    refused = _json_body_required()
+    if refused:
+        return refused
+    value = (request.get_json(silent=True) or {}).get(field)
+    if not isinstance(value, str) or not value.strip():
+        return jsonify({"success": False, "error": f"{field} is required"}), 400
+    # The value goes straight to the sidecar and is never logged here.
+    return _telegram_relay("POST", f"/login/{step}", {field: value})
+
+
+@app.route('/api/telegram/logout', methods=['POST'])
+@requires_telegram_import
+@requires_auth
+def telegram_logout():
+    refused = _json_body_required()
+    if refused:
+        return refused
+    return _telegram_relay("POST", "/logout", {})
+
+
+@app.route('/api/telegram/channels')
+@requires_telegram_import
+@requires_auth
+def telegram_channels():
+    return _telegram_relay("GET", "/channels")
+
+
+@app.route('/api/telegram/resolve', methods=['POST'])
+@requires_telegram_import
+@requires_auth
+def telegram_resolve():
+    refused = _json_body_required()
+    if refused:
+        return refused
+    try:
+        ref = tg_source.parse_channel_ref((request.get_json(silent=True) or {}).get('ref'))
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+
+    def transform(data):
+        channel = data.get("channel") or {}
+        data["label"] = tg_source.channel_label(channel)
+        data["topicId"] = ref.get("topicId")
+        return data
+
+    return _telegram_relay("POST", "/resolve", {"kind": ref["kind"], "value": ref["value"]}, transform=transform)
 
 
 @app.route('/api/update-version', methods=['POST'])
