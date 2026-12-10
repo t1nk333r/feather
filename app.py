@@ -1983,9 +1983,8 @@ class SourceManager:
             current = self.load_source()
             issues = _scan_catalog_health(candidate)
             # Only real artifact errors block. The scan also emits severity
-            # "info" notes under the same kinds (Garage cannot be ZIP-checked;
-            # a downloadURL on another host), which made every restore on
-            # Garage, or with an external URL, fail.
+            # "info" notes under the same kinds (a downloadURL on another
+            # host), which made every restore with an external URL fail.
             blocking = [issue for issue in issues
                         if issue.get('severity') == 'error'
                         and issue.get('kind') in ('missing-ipa', 'not-a-zip', 'empty-or-nonpublic-downloadURL')]
@@ -6559,12 +6558,17 @@ def _scan_catalog_health(source_data=None, base_url=None):
                 except Exception:
                     pass
 
-    if not is_local_backend:
-        add(None, None, "not-a-zip",
-            "Content validation (ZIP-file check) is unavailable for the Garage "
-            "backend -- only object existence is verified.", "info")
-
     return issues
+
+
+def _catalog_health_notes():
+    """Facts about what the scan could not check. They are not findings, so
+    they stay out of `issues`: a source-level line under "not-a-zip" read as
+    a failed check on every Garage deployment, with nothing to fix."""
+    if STORAGE_BACKEND == "garage":
+        return ["IPAs are stored in Garage, so the scan checks that each one "
+                "exists but does not open it to check that it is a valid ZIP."]
+    return []
 
 
 @app.route('/api/health')
@@ -6578,7 +6582,7 @@ def catalog_health():
     try:
         issues = _scan_catalog_health()
         _record_health_snapshot(issues, 'manual')
-        return jsonify({"issues": issues})
+        return jsonify({"issues": issues, "notes": _catalog_health_notes()})
     except Exception as e:
         logging.error(f"Health scan error: {str(e)}")
         return jsonify({"issues": [], "error": "scan failed"}), 200

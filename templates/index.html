@@ -279,21 +279,27 @@
         .menu-list button:disabled { color: var(--label-tertiary); cursor: default; }
 
         /* ---- app list ---- */
-        .toolbar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+        .toolbar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
         .toolbar input { flex: 1 1 220px; }
         .toolbar select { flex: 0 0 auto; width: auto; min-width: 140px; }
         .app-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }  /* rows may not outgrow the page */
+        /* A row is a div holding the open button and its own actions, because
+           an action button may not sit inside another button. */
         .app-row {
-            display: flex; align-items: center; gap: 14px;
-            width: 100%; text-align: left;
-            padding: 12px 14px;
+            display: flex; align-items: center; min-width: 0;
             background: var(--surface);
             border: 1px solid var(--border); border-radius: var(--radius-lg);
-            font: inherit; color: inherit; cursor: pointer;
             transition: border-color .15s;
         }
         .app-row:hover { border-color: var(--separator); }
-        .app-row:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+        .app-row-open {
+            display: flex; align-items: center; gap: 14px;
+            flex: 1; min-width: 0; text-align: left;
+            padding: 12px 14px; background: none; border: none; border-radius: inherit;
+            font: inherit; color: inherit; cursor: pointer;
+        }
+        .app-row-open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+        .app-row-actions { display: flex; gap: 6px; flex: none; padding-right: 14px; }
         .app-row-main { flex: 1; min-width: 0; }
         .app-row-main h3 { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .app-row-main p { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -322,7 +328,27 @@
         .platform-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -6px 0 16px; }
         .platform-bar .muted { font-size: 13px; }
         .badge.good { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success-text); }
-        @media (max-width: 600px) { .app-row-meta .version-text { display: none; } }
+        @media (max-width: 600px) {
+            .app-list:not(.grid) .app-row-meta .version-text { display: none; }
+            /* Badges wrap and the actions take their own line, so the name keeps its room. */
+            .app-list:not(.grid) .app-row { flex-wrap: wrap; }
+            .app-list:not(.grid) .app-row-meta { flex: 0 1 auto; max-width: 45%; flex-wrap: wrap; justify-content: flex-end; }
+            .app-list:not(.grid) .app-row-actions { width: 100%; padding: 0 14px 12px 72px; }
+        }
+        .app-list.grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr)); gap: 10px; }
+        .app-list.grid .app-row { flex-direction: column; align-items: stretch; }
+        .app-list.grid .app-row-open { flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 18px 12px 14px; }
+        .app-list.grid .app-icon { width: 64px; height: 64px; border-radius: 14px; }
+        .app-list.grid .app-row-main { width: 100%; }
+        .app-list.grid .app-row-meta { flex-wrap: wrap; justify-content: center; flex: none; }
+        .app-list.grid .app-row-actions { justify-content: center; padding: 0 12px 14px; }
+        .app-list .empty, .app-list .link-hint { grid-column: 1 / -1; }
+        .link-hint {
+            display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+            padding: 10px 14px; font-size: 14px;
+            border: 1px dashed var(--separator); border-radius: var(--radius-lg);
+        }
+        .link-hint span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 
         /* cards kept for job lists, news, snapshots */
         .app-card {
@@ -535,11 +561,28 @@
                     <option value="">All platforms</option>
                     <option value="ios">iOS</option>
                     <option value="android">Android</option>
+                    <option value="both">On both</option>
+                    <option value="ios-only">iOS only</option>
+                    <option value="android-only">Android only</option>
+                </select>
+                <select id="filterStatus" aria-label="Status" onchange="filterApps()">
+                    <option value="">Any status</option>
+                    <option value="job">Has an import job</option>
+                    <option value="nojob">No import job</option>
+                    <option value="failed">Last import failed</option>
+                    <option value="pending">Waiting for Android index</option>
+                    <option value="signers">Android signers differ</option>
+                    <option value="noicon">No icon</option>
                 </select>
                 <select id="sortBy" aria-label="Sort apps" onchange="filterApps()">
                     <option value="name">Sort by name</option>
                     <option value="date">Newest first</option>
+                    <option value="versions">Most versions</option>
                 </select>
+                <div class="seg" role="group" aria-label="Layout">
+                    <button type="button" id="viewList" onclick="setAppsView('list')">List</button>
+                    <button type="button" id="viewGrid" onclick="setAppsView('grid')">Grid</button>
+                </div>
             </div>
             <div id="appsList" class="app-list">
                 <p class="empty">Loading apps...</p>
@@ -1969,15 +2012,25 @@
             try {
                 const response = await fetch('/api/health');
                 const data = await response.json();
-                const issues = data.issues || [];
-
                 if (data.error) {
                     results.innerHTML = `<p style="color: var(--danger);">Scan failed: ${escapeHtml(data.error)}</p>`;
                     return;
                 }
 
+                // Severity "info" items and the scan's notes say what it could
+                // not check or what looks unusual. They are not problems, so
+                // they go under Notes, not under a problem heading.
+                const all = data.issues || [];
+                const issues = all.filter(issue => issue.severity !== 'info');
+                const notes = (data.notes || []).map(note => escapeHtml(note)).concat(all
+                    .filter(issue => issue.severity === 'info')
+                    .map(issue => `<strong>${escapeHtml(issue.bundleIdentifier || '')}${issue.version ? ' v' + escapeHtml(issue.version) : ''}</strong>: ${escapeHtml(issue.detail || '')}`));
+                const notesHtml = notes.length
+                    ? `<h3 style="margin-top: 20px;">Notes</h3><ul style="margin-top: 8px; color: var(--label-secondary);">${notes.map(n => `<li style="margin-bottom: 6px;">${n}</li>`).join('')}</ul>`
+                    : '';
+
                 if (issues.length === 0) {
-                    results.innerHTML = '<p style="color: var(--label-secondary);">No problems found.</p>';
+                    results.innerHTML = '<p style="color: var(--label-secondary);">No problems found.</p>' + notesHtml;
                     return;
                 }
 
@@ -2003,7 +2056,7 @@
                     });
                     html += '</ul>';
                 });
-                results.innerHTML = html;
+                results.innerHTML = html + notesHtml;
             } catch (error) {
                 console.error('Error running health scan:', error);
                 results.innerHTML = '<p style="color: var(--danger);">Scan failed. Try again.</p>';
@@ -2376,12 +2429,14 @@
             if (!allApps.length) appsList.innerHTML = '<p class="empty">Loading apps...</p>';
             try {
                 // Android is optional. A server without the sidecar still lists iOS apps.
-                const [iosResponse, androidResponse, retention, linksResponse] = await Promise.all([
+                const [iosResponse, androidResponse, retention, linksResponse, jobsResponse] = await Promise.all([
                     fetch('/api/apps'),
                     fetch('/api/android/apps').catch(() => null),
                     fetchRetention(),
                     fetch('/api/app-links').catch(() => null),
+                    fetch('/api/auto-import').catch(() => null),
                 ]);
+                autoImportJobsCache = jobsResponse && jobsResponse.ok ? ((await jobsResponse.json()).jobs || []) : [];
                 const ios = await iosResponse.json();
                 const android = androidResponse && androidResponse.ok ? await androidResponse.json() : [];
                 androidAppsCache = Array.isArray(android) ? android : [];
@@ -2459,34 +2514,212 @@
             const open = ios
                 ? `data-arg="${escapeHtml(ios.bundleIdentifier)}" onclick="editApp(this.dataset.arg)"`
                 : `data-arg="${escapeHtml(droid.package)}" onclick="openAndroidApp(this.dataset.arg)"`;
+            const jobs = jobsForEntry(entry);
+            const failed = jobs.some(job => job.lastResult && job.lastResult.status === 'error');
+            const name = entryName(entry);
+            const actions = jobs.length
+                ? `<div class="app-row-actions">
+                       <button type="button" class="btn btn-secondary btn-sm" data-platform="${ios ? 'ios' : 'android'}" data-id="${escapeHtml(ios ? ios.bundleIdentifier : droid.package)}"
+                           aria-label="Run import for ${escapeHtml(name)}" title="Run ${jobs.length === 1 ? 'its auto-import job' : `its ${jobs.length} auto-import jobs`} now (${escapeHtml(jobs.map(j => j.id).join(', '))})"
+                           onclick="runAppImport(this)">Run import</button>
+                   </div>`
+                : '';
             return `
-                <button type="button" class="app-row" ${open}>
-                    ${iconHtml}
-                    <div class="app-row-main">
-                        <h3>${escapeHtml(entryName(entry))}</h3>
-                        <p>${ids.map(escapeHtml).join(' · ')}${developer ? ' · ' + escapeHtml(developer) : ''}</p>
-                    </div>
-                    <div class="app-row-meta">${flags}${versions}</div>
-                </button>`;
+                <div class="app-row">
+                    <button type="button" class="app-row-open" ${open}>
+                        ${iconHtml}
+                        <div class="app-row-main">
+                            <h3>${escapeHtml(name)}</h3>
+                            <p>${ids.map(escapeHtml).join(' · ')}${developer ? ' · ' + escapeHtml(developer) : ''}</p>
+                        </div>
+                        <div class="app-row-meta">${failed ? '<span class="badge bad" title="The last auto-import run failed">Import failed</span>' : ''}${flags}${versions}</div>
+                    </button>
+                    ${actions}
+                </div>`;
         }
 
-        function renderApps(apps) {
+        // The auto-import jobs that publish to an app. A job names its app
+        // through its catalog ID, bundleIdentifier or package; a job that
+        // leaves them blank (they are read from the artifact) is matched
+        // through the IDs its last run published to.
+        function jobAppIds(job) {
+            const platforms = (job.lastResult && job.lastResult.platforms) || {};
+            const iosRun = platforms.ios && platforms.ios.preflight;
+            const droidRun = platforms.android;
+            return {
+                ios: job.catalogBundleIdentifier || job.bundleIdentifier
+                    || (iosRun && (iosRun.catalogBundleIdentifier || iosRun.bundleIdentifier)) || null,
+                android: job.package || (droidRun && (droidRun.package || (droidRun.preflight && droidRun.preflight.package))) || null,
+            };
+        }
+
+        function jobsForEntry(entry) {
+            const iosId = entry.ios && entry.ios.bundleIdentifier;
+            const pkg = entry.android && entry.android.package;
+            return autoImportJobsCache.filter(job => {
+                const ids = jobAppIds(job);
+                return (iosId && ids.ios === iosId) || (pkg && ids.android === pkg);
+            });
+        }
+
+        async function runAppImport(button) {
+            const entry = entryFor(button.dataset.platform, button.dataset.id);
+            const jobs = entry ? jobsForEntry(entry) : [];
+            if (!jobs.length) { showToast('This app has no auto-import job', 'info'); return; }
+            setButtonLoading(button, true);
+            try {
+                // One request per job: the server runs one import at a time
+                // and answers "busy" while another run holds it.
+                const lines = [];
+                let worst = 'success';
+                for (const job of jobs) {
+                    const response = await fetch('/api/auto-import/run', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: job.id }),
+                    });
+                    const data = await response.json();
+                    if (data.status === 'busy') {
+                        showToast('Another import is running. Try again when it finishes.', 'warning');
+                        return;
+                    }
+                    if (!response.ok) throw new Error(data.error || 'Import failed');
+                    const result = (data.results || {})[job.id];
+                    if (result && result.status === 'error') worst = 'error';
+                    // formatAutoImportResult escapes for HTML; showToast escapes again.
+                    const text = new DOMParser().parseFromString(formatAutoImportResult(result), 'text/html').body.textContent;
+                    lines.push(jobs.length > 1 ? `${job.id}: ${text}` : text);
+                }
+                showToast(lines.join(' | '), worst, entryName(entry));
+                await loadApps();
+            } catch (error) {
+                showToast('Import failed: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        // Layout of the Apps tab, kept per browser. Storage may be blocked,
+        // so every access is guarded and the list falls back to rows.
+        function appsView() {
+            try { return localStorage.getItem('feather.appsView') === 'grid' ? 'grid' : 'list'; } catch (_) { return 'list'; }
+        }
+
+        function setAppsView(view) {
+            try { localStorage.setItem('feather.appsView', view); } catch (_) {}
+            applyAppsView();
+        }
+
+        function applyAppsView() {
+            const view = appsView();
+            document.getElementById('appsList').classList.toggle('grid', view === 'grid');
+            ['list', 'grid'].forEach(v => {
+                const button = document.getElementById(v === 'list' ? 'viewList' : 'viewGrid');
+                button.classList.toggle('active', v === view);
+                button.setAttribute('aria-pressed', String(v === view));
+            });
+        }
+
+        // An iOS-only and an Android-only app with the same name are often
+        // one app published under two IDs. Offer a link; never make one
+        // unasked, since two unrelated apps can share a name.
+        function dismissedLinkHints() {
+            try { return JSON.parse(localStorage.getItem('feather.dismissedLinkHints') || '[]'); } catch (_) { return []; }
+        }
+
+        function linkSuggestions() {
+            const norm = n => (n || '').trim().toLowerCase();
+            const byName = (platform) => {
+                const groups = new Map();
+                allApps.filter(e => e[platform] && !e[platform === 'ios' ? 'android' : 'ios']).forEach(e => {
+                    const key = norm(entryName(e));
+                    if (key) groups.set(key, (groups.get(key) || []).concat(e));
+                });
+                return groups;
+            };
+            const iosOnly = byName('ios'), droidOnly = byName('android');
+            const dismissed = new Set(dismissedLinkHints());
+            const out = [];
+            iosOnly.forEach((iosEntries, key) => {
+                const droidEntries = droidOnly.get(key);
+                // Only an unambiguous pair: one build of that name on each side.
+                if (iosEntries.length !== 1 || !droidEntries || droidEntries.length !== 1) return;
+                const ios = iosEntries[0].ios, droid = droidEntries[0].android;
+                if (!dismissed.has(`${ios.bundleIdentifier}|${droid.package}`)) out.push({ ios, droid });
+            });
+            return out;
+        }
+
+        function renderLinkHint(s) {
+            const ids = `data-ios="${escapeHtml(s.ios.bundleIdentifier)}" data-android="${escapeHtml(s.droid.package)}"`;
+            return `<div class="link-hint">
+                <span><strong>${escapeHtml(s.ios.name)}</strong> is on iOS as <code>${escapeHtml(s.ios.bundleIdentifier)}</code> and on Android as <code>${escapeHtml(s.droid.package)}</code>. Same app?</span>
+                <button type="button" class="btn btn-secondary btn-sm" ${ids} onclick="acceptLinkHint(this)">Show as one app</button>
+                <button type="button" class="btn btn-secondary btn-sm" ${ids} onclick="dismissLinkHint(this)">Not the same</button>
+            </div>`;
+        }
+
+        async function acceptLinkHint(button) {
+            setButtonLoading(button, true);
+            try {
+                const response = await fetch('/api/app-links', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ios: button.dataset.ios, android: button.dataset.android }),
+                });
+                const result = await response.json();
+                showToast(result.success ? result.message : (result.error || 'Could not link the apps'), result.success ? 'success' : 'error');
+                if (result.success) await loadApps();
+            } catch (error) {
+                showToast('Could not link the apps: ' + error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        function dismissLinkHint(button) {
+            const list = dismissedLinkHints().concat(`${button.dataset.ios}|${button.dataset.android}`);
+            try { localStorage.setItem('feather.dismissedLinkHints', JSON.stringify(list)); } catch (_) {}
+            filterApps();
+        }
+
+        function renderApps(apps, filtering) {
             const appsList = document.getElementById('appsList');
+            applyAppsView();
             if (!allApps.length) {
                 appsList.innerHTML = '<p class="empty">No apps yet. Click Add app to upload an IPA or APK.</p>';
-            } else if (!apps.length) {
-                appsList.innerHTML = '<p class="empty">No apps match.</p>';
-            } else {
-                appsList.innerHTML = apps.map(renderAppRow).join('');
+                return;
             }
+            // Hints show on the unfiltered list only, so they never push a
+            // search result down or appear for apps the filter hid.
+            const hints = filtering ? '' : linkSuggestions().map(renderLinkHint).join('');
+            appsList.innerHTML = hints + (apps.length ? apps.map(renderAppRow).join('') : '<p class="empty">No apps match.</p>');
+        }
+
+        const PLATFORM_FILTERS = {
+            ios: e => !!e.ios,
+            android: e => !!e.android,
+            both: e => !!(e.ios && e.android),
+            'ios-only': e => !!e.ios && !e.android,
+            'android-only': e => !!e.android && !e.ios,
+        };
+        const STATUS_FILTERS = {
+            job: e => jobsForEntry(e).length > 0,
+            nojob: e => jobsForEntry(e).length === 0,
+            failed: e => jobsForEntry(e).some(job => job.lastResult && job.lastResult.status === 'error'),
+            pending: e => !!(e.android && e.android.pending),
+            signers: e => !!(e.android && e.android.mixed_signers),
+            noicon: e => (e.ios && !e.ios.iconURL) || (e.android && !e.android.icon),
+        };
+
+        function versionCount(e) {
+            return ((e.ios && e.ios.versions) || []).length + ((e.android && e.android.versions) || []).length;
         }
 
         function filterApps() {
             const searchTerm = (document.getElementById('searchInput')?.value || '').toLowerCase();
             const platform = document.getElementById('filterPlatform')?.value || '';
+            const status = document.getElementById('filterStatus')?.value || '';
             const sortBy = document.getElementById('sortBy')?.value || 'name';
 
-            let filtered = allApps.filter(e => !platform || e[platform]);
+            let filtered = allApps.filter(e => (!platform || PLATFORM_FILTERS[platform](e)) && (!status || STATUS_FILTERS[status](e)));
             if (searchTerm) {
                 filtered = filtered.filter(e =>
                     [e.ios && e.ios.name, e.ios && e.ios.bundleIdentifier, e.ios && e.ios.developerName,
@@ -2496,8 +2729,10 @@
             filtered.sort((a, b) => sortBy === 'date'
                 // Only iOS builds carry an added date, so Android-only apps sort last.
                 ? ((b.ios && b.ios.addedDate) || '').localeCompare((a.ios && a.ios.addedDate) || '')
-                : entryName(a).localeCompare(entryName(b)));
-            renderApps(filtered);
+                : sortBy === 'versions'
+                    ? versionCount(b) - versionCount(a) || entryName(a).localeCompare(entryName(b))
+                    : entryName(a).localeCompare(entryName(b)));
+            renderApps(filtered, !!(searchTerm || platform || status));
         }
 
         // The bar under a dialog's header: an iOS / Android switch when the
