@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A red 40dp square centred in the 108dp layer, drawn in a 54-unit
+     viewport through a group that scales it 2x. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="54" android:viewportHeight="54">
+    <group android:scaleX="2" android:scaleY="2">
+        <path android:fillColor="@color/icon_foreground" android:pathData="M8.5,8.5h10v10h-10z"/>
+    </group>
+</vector>
