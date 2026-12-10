@@ -2016,6 +2016,23 @@ def test_health_flags_empty_icon(authed_client):
     assert len(missing_icon) == 1
 
 
+def test_health_garage_zip_note_is_not_an_issue(authed_client, monkeypatch):
+    """On Garage the scan cannot ZIP-check IPAs. That is a note, not a
+    finding: as a source-level "not-a-zip" issue it read as a failed check
+    on every Garage deployment, with nothing for the operator to fix."""
+    app_module = authed_client.app_module
+    with open(os.path.join(app_module.DATA_DIR, "source.json"), "w") as f:
+        f.write(json.dumps(seed_source()))
+
+    monkeypatch.setattr(app_module, "STORAGE_BACKEND", "garage")
+    body = authed_client.get("/api/health").get_json()
+    assert not [i for i in body["issues"] if i["kind"] == "not-a-zip"]
+    assert len(body["notes"]) == 1 and "Garage" in body["notes"][0]
+
+    monkeypatch.setattr(app_module, "STORAGE_BACKEND", "local")
+    assert authed_client.get("/api/health").get_json()["notes"] == []
+
+
 def test_health_requires_auth(client):
     """Unauthenticated GET /api/health must 401 -- the report leaks
     internal filesystem paths."""
