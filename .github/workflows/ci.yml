@@ -118,7 +118,7 @@ jobs:
           echo "ok: refuses to boot without ADMIN_PASSWORD, and names it"
           docker run --rm -e ADMIN_PASSWORD=ci-smoke-test-not-a-real-password \
             -e DATA_DIR=/tmp/feather-data "$IMAGE:main" \
-            python -c "import app, pyaxmlparser, yaml, boto3, waitress; print('imports ok')" \
+            python -c "import app, pyaxmlparser, resvg_py, yaml, boto3, waitress; print('imports ok')" \
             | grep -q "imports ok"
           echo "ok: runtime dependencies import"
           for m in migrate_ipas_to_garage migrate_icons_to_garage; do

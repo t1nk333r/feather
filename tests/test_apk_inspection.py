@@ -226,3 +226,146 @@ def test_debuggable_flag(tmp_path, monkeypatch, value, expected):
     path = tmp_path / "a.apk"
     path.write_bytes(b"x")
     assert inspect_apk(str(path)).debuggable is expected
+
+
+# --- vector-only launcher icons ----------------------------------------------
+
+_VECTOR_FIXTURE = __import__("pathlib").Path(__file__).parent / "fixtures" / "vector_icon_apk" / "vector_icon.apk"
+
+
+def test_extract_apk_icon_renders_a_real_vector_adaptive_icon():
+    """tests/fixtures/vector_icon_apk is a resources-only APK that aapt2 built
+    from src/: binary XML and a real resources.arsc, no rasters. Its adaptive
+    icon is a blue colour resource behind a red 40dp square drawn through a
+    scaled group. Launchers show the centre 72dp of the 108dp layers."""
+    import io
+    from PIL import Image
+    from scripts.apk_inspection import extract_apk_icon
+    img = Image.open(io.BytesIO(extract_apk_icon(_VECTOR_FIXTURE))).convert("RGBA")
+    assert img.size == (512, 512)
+    assert img.getpixel((256, 256)) == (255, 0, 0, 255)   # foreground square in the centre
+    assert img.getpixel((40, 256)) == (0, 0, 255, 255)    # background outside it
+    assert img.getpixel((2, 2))[3] == 0                   # rounded mask clears the corner
+    # The square spans 34..74dp of the layer, 16..56 of the 72dp view.
+    edge = round(16 / 72 * 512)
+    assert img.getpixel((edge - 4, 256))[:3] == (0, 0, 255)
+    assert img.getpixel((edge + 4, 256))[:3] == (255, 0, 0)
+
+
+class _FakeResources:
+    def __init__(self, values):
+        self.values = values
+
+    def get_resolved_res_configs(self, res_id):
+        class Config:
+            def get_density(self):
+                return 0
+        return [(Config(), self.values[res_id])] if res_id in self.values else []
+
+
+class _FakeVectorApk:
+    def __init__(self, values):
+        self.resources = _FakeResources(values)
+
+    def get_app_icon(self, max_dpi=65536):
+        return "res/mipmap-anydpi-v26/ic_launcher.xml"
+
+    def get_attribute_value(self, tag, attribute):
+        return "@7F010000" if (tag, attribute) == ("application", "icon") else None
+
+    def get_android_resources(self):
+        return self.resources
+
+
+def _vector_apk(tmp_path, monkeypatch, members, values=None):
+    """An APK of plain-XML drawables whose manifest icon is
+    res/mipmap-anydpi-v26/ic_launcher.xml (resource 0x7F010000)."""
+    import zipfile
+    import pyaxmlparser
+    path = tmp_path / "v.apk"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"x")
+        zf.writestr("resources.arsc", b"x")
+        for name, text in members.items():
+            zf.writestr(name, text)
+    table = {0x7F010000: "res/mipmap-anydpi-v26/ic_launcher.xml", **(values or {})}
+    monkeypatch.setattr(pyaxmlparser, "APK", lambda p: _FakeVectorApk(table))
+    return path
+
+
+def _render(path):
+    import io
+    from PIL import Image
+    from scripts.apk_inspection import extract_apk_icon
+    png = extract_apk_icon(path)
+    return None if png is None else Image.open(io.BytesIO(png)).convert("RGBA")
+
+
+_NS = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+_ADAPTIVE = (f'<adaptive-icon {_NS}><background android:drawable="@7F020000"/>'
+             f'<foreground android:drawable="@7F020001"/></adaptive-icon>')
+
+
+def _vector(body, viewport=108):
+    return (f'<vector {_NS} android:width="108dp" android:height="108dp" '
+            f'android:viewportWidth="{viewport}" android:viewportHeight="{viewport}">{body}</vector>')
+
+
+def test_vector_icon_even_odd_hole_shows_the_background(tmp_path, monkeypatch):
+    ring = "M24,24h60v60h-60z M44,44h20v20h-20z"
+    path = _vector_apk(tmp_path, monkeypatch, {
+        "res/mipmap-anydpi-v26/ic_launcher.xml": _ADAPTIVE,
+        "res/fg.xml": _vector(f'<path android:fillColor="#FFFFFFFF" android:fillType="1" android:pathData="{ring}"/>'),
+    }, {0x7F020000: "#FF00FF00", 0x7F020001: "res/fg.xml"})
+    img = _render(path)
+    assert img.getpixel((256, 256))[:3] == (0, 255, 0)     # the hole
+    assert img.getpixel((100, 256))[:3] == (255, 255, 255)  # the ring
+
+
+def test_vector_icon_shape_gradient_runs_top_to_bottom_at_270(tmp_path, monkeypatch):
+    shape = (f'<shape {_NS}><gradient android:startColor="#FFFF0000" android:endColor="#FF0000FF" '
+             f'android:angle="270"/></shape>')
+    path = _vector_apk(tmp_path, monkeypatch, {
+        "res/mipmap-anydpi-v26/ic_launcher.xml": _ADAPTIVE,
+        "res/bg.xml": shape,
+        "res/fg.xml": _vector(""),
+    }, {0x7F020000: "res/bg.xml", 0x7F020001: "res/fg.xml"})
+    img = _render(path)
+    top, bottom = img.getpixel((256, 8)), img.getpixel((256, 503))
+    assert top[0] > 150 and top[2] < 100
+    assert bottom[2] > 150 and bottom[0] < 100
+
+
+def test_vector_icon_clip_path_clips_the_following_siblings(tmp_path, monkeypatch):
+    body = ('<group><clip-path android:pathData="M0,0h54v108h-54z"/>'
+            '<path android:fillColor="#FFFF0000" android:pathData="M0,0h108v108h-108z"/></group>')
+    path = _vector_apk(tmp_path, monkeypatch, {
+        "res/mipmap-anydpi-v26/ic_launcher.xml": _ADAPTIVE,
+        "res/fg.xml": _vector(body),
+    }, {0x7F020000: "#FF0000FF", 0x7F020001: "res/fg.xml"})
+    img = _render(path)
+    assert img.getpixel((128, 256))[:3] == (255, 0, 0)  # left half: clipped-in foreground
+    assert img.getpixel((384, 256))[:3] == (0, 0, 255)  # right half: background
+
+
+def test_vector_icon_never_injects_attribute_text_into_the_svg(tmp_path, monkeypatch):
+    """pathData is untrusted; one that would close the attribute and smuggle
+    in an element is dropped, so only the background draws."""
+    evil = 'M0,0h108v108h-108z"/><image href="file:///etc/passwd'
+    path = _vector_apk(tmp_path, monkeypatch, {
+        "res/mipmap-anydpi-v26/ic_launcher.xml": _ADAPTIVE,
+        "res/fg.xml": _vector(f'<path android:fillColor="#FFFF0000" android:pathData={__import__("xml.sax.saxutils", fromlist=["quoteattr"]).quoteattr(evil)}/>'),
+    }, {0x7F020000: "#FF0000FF", 0x7F020001: "res/fg.xml"})
+    img = _render(path)
+    assert img.getpixel((256, 256))[:3] == (0, 0, 255)
+
+
+def test_vector_icon_over_budget_or_reference_loop_never_raises(tmp_path, monkeypatch):
+    from scripts import apk_inspection
+    many = "".join('<path android:fillColor="#FFFF0000" android:pathData="M0,0h1v1z"/>'
+                   for _ in range(apk_inspection._MAX_VECTOR_NODES + 1))
+    path = _vector_apk(tmp_path, monkeypatch, {
+        "res/mipmap-anydpi-v26/ic_launcher.xml": _ADAPTIVE,
+        "res/fg.xml": _vector(many),
+    }, {0x7F020000: "@7F020000", 0x7F020001: "res/fg.xml"})   # the background refers to itself
+    assert _render(path) is None

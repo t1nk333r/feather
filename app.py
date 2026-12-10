@@ -2951,7 +2951,7 @@ class AndroidRepoManager:
 
     def backfill_icons(self):
         """Give every package without a published icon one from its newest
-        APK. Returns {"added": n, "missing": [packages with no raster icon]}."""
+        APK. Returns {"added": n, "missing": [packages with no icon Feather can draw]}."""
         added, missing = 0, []
         packages = set()
         if os.path.isdir(FDROID_REPO_DIR):
@@ -8012,7 +8012,7 @@ def android_request_update():
         if icons["added"]:
             message += f"; extracted {icons['added']} missing icon(s)"
         if icons["missing"]:
-            message += f"; no raster icon in: {', '.join(icons['missing'][:5])}"
+            message += f"; no icon found in: {', '.join(icons['missing'][:5])}"
         return jsonify({"success": True, "message": message, "icons": icons, "garage": mirror})
     except Exception as e:
         logging.error(f"Error requesting Android index update: {str(e)}")
