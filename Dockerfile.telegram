@@ -1,0 +1,23 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# telegram-reader (plan 092): the only container that holds the operator's
+# Telegram session. These pins live here, not in requirements.txt: the main
+# image does not need them, and pyaes (a Telethon dependency) ships only as
+# a pure-Python sdist. telegram_reader.py calls Telethon's private
+# _iter_download, so moving telethon off 1.46.0 needs a re-check.
+RUN pip install --no-cache-dir telethon==1.46.0 cryptg==0.6.1
+
+COPY scripts/telegram_reader.py .
+
+# Non-root, and a 0700 session directory. A new named volume copies this
+# directory's owner and mode, which the reader checks at startup.
+RUN groupadd -r tgreader && useradd -r -g tgreader tgreader \
+    && mkdir -p /var/lib/feather-telegram \
+    && chown tgreader:tgreader /var/lib/feather-telegram \
+    && chmod 700 /var/lib/feather-telegram
+USER tgreader
+
+EXPOSE 8090
+CMD ["python", "telegram_reader.py"]

@@ -87,6 +87,7 @@ Open `http://<host>:7000`, sign in with `ADMIN_PASSWORD`, and add an app. Put a 
 | Scheduled auto-import (inside the app) | ✓ | ✓ | **Import** tab, *Save & auto-import* |
 | Cron importer (separate container) | ✓ | ✓ | [Cron importer](#cron-release-importer) |
 | Telegram bot (forward a file, then `/add`) | ✓ | ✓ | [Telegram](#telegram-ingest-and-notifications) |
+| Telegram channels (scheduled, through your account) | ✓ | ✓ | [Telegram channels](#telegram-channel-import) |
 
 What every path has in common:
 
@@ -206,6 +207,23 @@ Pending uploads survive worker restarts in `data/telegram-pending/pending.sqlite
 
 Notifications post catalog events to a chat. `add_app`, `add_version`, `delete_app` and `android_add_apk` are on by default. `TELEGRAM_NOTIFY_EVENTS` can also turn on `delete_version`, `prune_versions` (a retention policy removed older versions) and `health_transition`.
 
+### Telegram channel import
+
+Some apps are published only in Telegram channels. Feather can watch those channels and publish the newest IPA or APK on the auto-import schedule, with the same *Run import* button, history and failure badges as GitHub jobs. It reads channels through a Telegram **user** account, because a bot cannot read channels it does not run. [Plan 092](./plans/092-research-telegram-channel-import.md) has the research and the reasons for each choice.
+
+1. In `.env`, set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` (from my.telegram.org), `TELEGRAM_CHANNEL_IMPORT=true`, `TELEGRAM_READER_TOKEN` (24+ random characters, for example `openssl rand -hex 32`), and add `telegram-user` to `COMPOSE_PROFILES`.
+2. `docker compose pull && docker compose up -d` starts the `telegram-reader` container.
+3. Under **Settings › Telegram account**, sign in by scanning the QR code from Telegram's *Devices* screen, or with the phone number, the login code and the two-step password.
+4. On the **Import** tab, under *Import from a Telegram channel*, pick a joined channel or paste its link, set the file pattern, and choose *Save & auto-import*.
+
+What to know:
+
+- **The session is the whole account.** It lives only in the `telegram-reader` container's own volume, never under `data/`, and the app reaches the reader with the shared token. Use an established secondary account that joins only these channels. Telegram watches accounts that use unofficial clients, and a ban would also lock you out of Telegram. To revoke access, end the *Feather importer* session from the account's device list.
+- **It only reads.** The reader has no code that sends, joins, leaves or marks anything as read, and it only reads channels and supergroups the account has already joined.
+- **Protected channels are refused.** If a channel has content protection on, the job fails with that reason and nothing is downloaded. The owner has asked that its files not be passed on, and Feather republishes them publicly.
+- **The binary still decides.** The file pattern only picks the post. The ID and version come from the file, a version you already have stores nothing, and a file the inspector refuses is remembered so it is not downloaded again. A post's text becomes the description only when the job creates the app.
+- **Only the newest file counts.** A run looks at the last 50 posts (up to 100) and takes the newest matching file per platform, so a first run imports one version, not the backlog. A post edited to carry a new file is picked up. Files over 2 GiB are refused before downloading.
+
 ---
 
 ## More admin tools
@@ -243,7 +261,8 @@ All settings go in `.env`, and [`.env.example`](./.env.example) explains every v
 | `FEATHER_BASE_URL` / `FEATHER_ADMIN_PASSWORD` | none | How the cron importer and the bot reach the app. Set the URL to `http://altstore-manager:5000`. |
 | `RELEASE_IMPORT_*`, `GITHUB_TOKEN`, `GITLAB_TOKEN` | off | Cron importer. |
 | `TELEGRAM_*`, `BOT_API_*` | off | Telegram ingest and notifications. |
-| `COMPOSE_PROFILES` | none | Any of `android`, `telegram` and `release-import`, comma-separated. |
+| `TELEGRAM_CHANNEL_IMPORT`, `TELEGRAM_READER_TOKEN`, `TELEGRAM_READER_URL` | off, none, `http://telegram-reader:8090` | [Telegram channel import](#telegram-channel-import). |
+| `COMPOSE_PROFILES` | none | Any of `android`, `telegram`, `telegram-user` and `release-import`, comma-separated. |
 
 ---
 
@@ -260,6 +279,7 @@ Use `pull`, not `--build`. CI has already built and smoke-tested these exact ima
 | `ghcr.io/t1nk333r/feather` | `altstore-manager`, `release-import` | always for `altstore-manager`, profile `release-import` for `release-import` |
 | `ghcr.io/t1nk333r/feather-bot` | `ipa-ingest-bot` | profile `telegram` |
 | `ghcr.io/t1nk333r/feather-fdroid` | `fdroid-index` | profile `android` |
+| `ghcr.io/t1nk333r/feather-telegram` | `telegram-reader` | profile `telegram-user` |
 
 Quick checks after an update:
 
@@ -334,7 +354,7 @@ ADMIN_PASSWORD=x .venv/bin/python -m pytest tests/ -q
 
 Set `ADMIN_PASSWORD` even for tests, because the app refuses to import without it.
 
-CI (`.github/workflows/ci.yml`) runs on every push and pull request. It runs the tests on Python 3.11 (the container's version) and 3.14, checks the `requests` pin, then builds and smoke-tests all three images. Only `main` publishes to GHCR, and only after every smoke test passes.
+CI (`.github/workflows/ci.yml`) runs on every push and pull request. It runs the tests on Python 3.11 (the container's version) and 3.14, checks the `requests` pin, then builds and smoke-tests all four images. Only `main` publishes to GHCR, and only after every smoke test passes.
 
 Rules that have each broken a build before:
 
@@ -356,6 +376,8 @@ scripts/certificate_inspection.py   .p12 / .mobileprovision inspector
 scripts/release_source_ingest.py    GitHub/GitLab release importer (cron and in-app)
 scripts/feather_mcp.py              MCP server for agents (stdlib only)
 scripts/telegram_bot_ingest.py      Telegram ingest worker
+scripts/telegram_reader.py          Telegram channel reader (Dockerfile.telegram)
+scripts/telegram_channel_source.py  Telegram channel jobs, app side
 scripts/fdroid_index_loop.sh        F-Droid sidecar rebuild loop
 scripts/migrate_*_to_garage.py      one-shot migrations from local disk to Garage
 Dockerfile, Dockerfile.bot, Dockerfile.fdroid, compose.yml

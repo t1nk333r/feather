@@ -209,6 +209,10 @@
         }
         select[multiple] { background-image: none; padding-right: 12px; }
 
+        /* A class that sets display (.btn, .retention-row, .info-box) would
+           otherwise override the hidden attribute and show the element. */
+        [hidden] { display: none !important; }
+
         /* ---- buttons ---- */
         .btn {
             display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -697,6 +701,95 @@
                 </div>
             </form>
 
+            <!-- Telegram channel jobs (plan 092) -->
+            <form id="tgImportForm" class="panel" data-telegram hidden onsubmit="saveTelegramJob(event)">
+                <div class="page-head" style="margin-bottom: 10px;">
+                    <div>
+                        <h3>Import from a Telegram channel</h3>
+                        <p>Publish the newest IPA or APK posted in a channel your Telegram account has joined, on the same schedule as the jobs below.</p>
+                    </div>
+                </div>
+                <p id="tgImportHint" class="muted" hidden></p>
+                <div class="form-group">
+                    <label for="tgChannelPick">Channel</label>
+                    <select id="tgChannelPick" onchange="pickTelegramChannel(this.value)">
+                        <option value="">Choose a joined channel</option>
+                    </select>
+                    <div class="retention-row" style="margin-top: 8px;">
+                        <input id="tgChannelRef" type="text" aria-label="Channel link" placeholder="or paste @name, a t.me link or an invite link">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="resolveTelegramChannel(this)">Find</button>
+                    </div>
+                    <small id="tgChannelChosen" class="field-hint" role="status"></small>
+                </div>
+                <div class="grid-2">
+                    <div class="form-group">
+                        <label for="tgAssetGlob">File pattern</label>
+                        <input id="tgAssetGlob" type="text" value="*.ipa" placeholder="*.ipa">
+                    </div>
+                    <div class="form-group">
+                        <label for="tgExclude">Exclude pattern <span class="optional">optional</span></label>
+                        <input id="tgExclude" type="text" placeholder="*-tvOS.ipa">
+                    </div>
+                </div>
+                <small class="field-hint" style="margin: -8px 0 16px;">Matches the file name of each post. The app's ID and version are still read from the file itself.</small>
+                <div class="form-group">
+                    <label class="checkbox-label"><input type="checkbox" id="tgCreateIfMissing"> Create the app if it is not in the catalog yet</label>
+                </div>
+                <div class="grid-2">
+                    <div class="form-group">
+                        <label for="tgName">Name for a new app</label>
+                        <input id="tgName" type="text">
+                    </div>
+                    <div class="form-group">
+                        <label for="tgDeveloper">Developer for a new app</label>
+                        <input id="tgDeveloper" type="text">
+                    </div>
+                </div>
+                <details class="more" id="tgAdvanced">
+                    <summary>Advanced options</summary>
+                    <div class="grid-2">
+                        <div class="form-group">
+                            <label for="tgMatchMode">Match mode</label>
+                            <select id="tgMatchMode">
+                                <option value="glob">Glob</option>
+                                <option value="regex">Regular expression</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="tgScanLimit">Posts to look through</label>
+                            <input id="tgScanLimit" type="number" min="1" max="100" value="50">
+                        </div>
+                    </div>
+                    <div class="grid-2">
+                        <div class="form-group">
+                            <label for="tgBundleId">Expected bundle ID</label>
+                            <input id="tgBundleId" type="text" placeholder="read from the IPA">
+                        </div>
+                        <div class="form-group">
+                            <label for="tgPackage">Expected Android package</label>
+                            <input id="tgPackage" type="text" placeholder="read from the APK">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="tgCatalogId">Publish under catalog ID <span class="optional">iOS</span></label>
+                        <input id="tgCatalogId" type="text" placeholder="the IPA's own bundle ID">
+                    </div>
+                    <div class="grid-2">
+                        <div class="form-group">
+                            <label for="tgJobId">Job ID</label>
+                            <input id="tgJobId" type="text" placeholder="derived from the channel">
+                        </div>
+                        <div class="form-group">
+                            <label>&nbsp;</label>
+                            <label class="checkbox-label"><input type="checkbox" id="tgJobEnabled" checked> Job enabled</label>
+                        </div>
+                    </div>
+                </details>
+                <div class="btn-group">
+                    <button type="submit" class="btn" id="tgSaveJobBtn">Save &amp; auto-import</button>
+                </div>
+            </form>
+
             <div class="panel">
                 <div class="page-head" style="margin-bottom: 10px;">
                     <div>
@@ -757,6 +850,7 @@
                     <button type="button" data-section="android-repo" onclick="switchSettings('android-repo')">Android repository</button>
                     <button type="button" data-section="retention" onclick="switchSettings('retention')">Old versions</button>
                     <button type="button" data-section="tokens" onclick="switchSettings('tokens')">API tokens</button>
+                    <button type="button" data-section="telegram" data-telegram hidden onclick="switchSettings('telegram')">Telegram account</button>
                     <button type="button" data-section="backups" onclick="switchSettings('backups')">Device backups</button>
                     <button type="button" data-section="maintenance" onclick="switchSettings('maintenance')">Maintenance</button>
                     <button type="button" data-section="certificate" onclick="switchSettings('certificate')">Certificate check</button>
@@ -950,6 +1044,47 @@
                             </div>
                             <button type="submit" class="btn">Create token</button>
                         </form>
+                    </div>
+
+                    <!-- Telegram account (plan 092) -->
+                    <div id="settings-telegram" class="settings-section">
+                        <h2>Telegram account</h2>
+                        <p>Telegram channel jobs on the Import tab read channels through this account. Feather only lists and downloads files from channels the account has already joined. It never sends, joins or marks anything as read.</p>
+                        <div class="info-box" style="margin-bottom: 16px;">
+                            <p style="color: var(--label);"><strong>This signs Feather in as a Telegram user.</strong> Anyone who gets the session can use the account, and Telegram watches accounts that use unofficial clients. Use an established secondary account that joins only these channels. To revoke access, end the "Feather importer" session from the account's device list in Telegram.</p>
+                        </div>
+                        <div class="panel">
+                            <div id="tgStatus" role="status" class="muted">Checking...</div>
+                            <div id="tgLogin" hidden style="margin-top: 14px;">
+                                <div class="seg" role="group" aria-label="Sign-in method" style="margin-bottom: 14px;">
+                                    <button type="button" id="tgMethodQr" class="active" aria-pressed="true" onclick="setTelegramMethod('qr')">QR code</button>
+                                    <button type="button" id="tgMethodPhone" aria-pressed="false" onclick="setTelegramMethod('phone')">Phone number</button>
+                                </div>
+                                <div id="tgQrPane">
+                                    <p class="muted" style="margin-bottom: 10px;">In Telegram on your phone, open Settings, then Devices, choose Link Desktop Device and scan this code.</p>
+                                    <button type="button" class="btn" id="tgQrBtn" onclick="startTelegramQr(this)">Show QR code</button>
+                                    <div id="tgQrBox" hidden style="margin-top: 12px;">
+                                        <img id="tgQrImage" alt="Telegram sign-in QR code" width="240" height="240" style="background: #fff; border-radius: 12px; padding: 8px;">
+                                        <p id="tgQrState" class="muted" role="status"></p>
+                                    </div>
+                                </div>
+                                <div id="tgPhonePane" hidden>
+                                    <form onsubmit="sendTelegramCode(event)" class="retention-row" style="margin-bottom: 10px;">
+                                        <input id="tgPhone" type="tel" autocomplete="off" aria-label="Phone number" placeholder="+15551234567" style="max-width: 16em;">
+                                        <button type="submit" class="btn btn-secondary" id="tgSendCodeBtn">Send code</button>
+                                    </form>
+                                    <form id="tgCodeForm" onsubmit="submitTelegramCode(event)" class="retention-row" hidden>
+                                        <input id="tgCode" inputmode="numeric" autocomplete="one-time-code" aria-label="Login code" placeholder="Code from Telegram" style="max-width: 12em;">
+                                        <button type="submit" class="btn" id="tgCodeBtn">Sign in</button>
+                                    </form>
+                                </div>
+                                <form id="tgPasswordForm" onsubmit="submitTelegramPassword(event)" class="retention-row" hidden style="margin-top: 10px;">
+                                    <input id="tgPassword" type="password" autocomplete="off" aria-label="Two-step verification password" placeholder="Two-step verification password" style="max-width: 18em;">
+                                    <button type="submit" class="btn" id="tgPasswordBtn">Continue</button>
+                                </form>
+                            </div>
+                            <button type="button" class="btn btn-quiet btn-sm" id="tgLogoutBtn" hidden style="margin-top: 14px;" onclick="logoutTelegram(this)">Sign out of Telegram</button>
+                        </div>
                     </div>
 
                     <!-- Device backups -->
@@ -1397,9 +1532,9 @@
         // and the location hash keeps the place across reloads (#settings/tokens).
         const TAB_LOADERS = {
             apps: () => loadApps(),
-            import: () => loadAutoImport(),
+            import: () => { loadAutoImport(); loadTelegramImport(); },
             share: () => loadAndroidStatus(),
-            settings: () => switchSettings(currentSettings, false),
+            settings: () => { fetchTelegramStatus(); switchSettings(currentSettings, false); },
         };
         const SETTINGS_LOADERS = {
             'source': () => loadSourceInfo(),
@@ -1407,6 +1542,7 @@
             'tokens': () => loadApiTokens(),
             'retention': () => loadRetentionDefault(),
             'backups': () => loadDeviceBackups(),
+            'telegram': () => loadTelegramAccount(),
         };
         let currentTab = 'apps';
         let currentSettings = 'source';
@@ -2546,10 +2682,14 @@
             const platforms = (job.lastResult && job.lastResult.platforms) || {};
             const iosRun = platforms.ios && platforms.ios.preflight;
             const droidRun = platforms.android;
+            // A Telegram job also remembers the IDs it has published to,
+            // so a later run with nothing new keeps the match.
+            const learned = (job.telegram && job.telegram.ids) || {};
             return {
                 ios: job.catalogBundleIdentifier || job.bundleIdentifier
-                    || (iosRun && (iosRun.catalogBundleIdentifier || iosRun.bundleIdentifier)) || null,
-                android: job.package || (droidRun && (droidRun.package || (droidRun.preflight && droidRun.preflight.package))) || null,
+                    || (iosRun && (iosRun.catalogBundleIdentifier || iosRun.bundleIdentifier)) || learned.ios || null,
+                android: job.package || (droidRun && (droidRun.package || (droidRun.preflight && droidRun.preflight.package)))
+                    || learned.android || null,
             };
         }
 
@@ -3911,7 +4051,9 @@
             }
             const status = result.status || 'unknown';
             if (status === 'published') return `Published ${escapeHtml(result.version || '')}`;
-            if (status === 'skipped') return `Skipped (already have ${escapeHtml(result.version || '')})`;
+            if (status === 'skipped') return result.version
+                ? `Skipped (already have ${escapeHtml(result.version)})`
+                : `Skipped: ${escapeHtml(result.message || 'nothing new')}`;
             if (status === 'error') return `Error: ${escapeHtml(result.message || 'unknown error')}`;
             return escapeHtml(status);
         }
@@ -3932,7 +4074,7 @@
                             <div class="app-info">
                                 <h3>${escapeHtml(job.catalogBundleIdentifier || job.bundleIdentifier || job.package || job.id)}</h3>
                                 <p><strong>Job ID:</strong> ${escapeHtml(job.id)}</p>
-                                <p><strong>Provider:</strong> ${escapeHtml(job.provider)} &middot; <strong>Repo:</strong> ${escapeHtml(job.project)}</p>
+                                <p><strong>Provider:</strong> ${escapeHtml(job.provider)} &middot; <strong>${job.provider === 'telegram' ? 'Channel' : 'Repo'}:</strong> ${escapeHtml(job.project)}</p>
                                 <div class="version-info">
                                     <strong>Status:</strong> <span style="color: ${statusColor};">${formatAutoImportResult(job.lastResult)}</span> |
                                     <strong>Last run:</strong> ${escapeHtml(lastRun)}
@@ -4035,6 +4177,7 @@
                 showToast('Job not found', 'error');
                 return;
             }
+            if (job.provider === 'telegram') { editTelegramJob(job); return; }
             const f = document.getElementById('importRepoForm');
             f.provider.value = job.provider;
             f.project.value = job.project;
@@ -4133,6 +4276,305 @@
                 showToast('Error running auto-import: ' + error.message, 'error');
             } finally {
                 if (btn) setButtonLoading(btn, false);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Telegram channel import (plan 092). The server relays to the
+        // telegram-reader sidecar; every /api/telegram route answers 404
+        // while TELEGRAM_CHANNEL_IMPORT is off, which hides all of this.
+        // ------------------------------------------------------------------
+        let telegramState = { enabled: false };
+        let telegramChannels = [];
+        let telegramChosen = null;   // {id, title, username, noforwards, label, topicId}
+        let telegramQrTimer = null;
+
+        async function fetchTelegramStatus() {
+            try {
+                const response = await fetch('/api/telegram/status');
+                telegramState = response.status === 404 ? { enabled: false } : await response.json();
+            } catch (_) {
+                telegramState = { enabled: false };
+            }
+            document.querySelectorAll('[data-telegram]').forEach(el => { el.hidden = !telegramState.enabled; });
+            return telegramState;
+        }
+
+        async function telegramPost(path, body) {
+            const response = await fetch(path, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok || data.success === false) throw new Error(data.error || `Request failed (${response.status})`);
+            return data;
+        }
+
+        function telegramStatusText(state) {
+            if (!state.reachable) return `The Telegram reader is not available: ${state.error || 'unknown error'}. Start the telegram-reader service (COMPOSE_PROFILES=telegram-user).`;
+            if (state.authorized) {
+                const a = state.account || {};
+                const who = [a.displayName, a.username ? '@' + a.username : ''].filter(Boolean).join(' ');
+                return `Signed in as ${who || 'a Telegram account'}.`;
+            }
+            return 'Not signed in.';
+        }
+
+        async function loadTelegramAccount() {
+            const state = await fetchTelegramStatus();
+            if (!state.enabled) return;
+            const statusEl = document.getElementById('tgStatus');
+            statusEl.textContent = telegramStatusText(state);
+            if (state.floodWaitUntil) statusEl.textContent += ` Telegram asked Feather to pause until ${new Date(state.floodWaitUntil * 1000).toLocaleString()}.`;
+            const signedIn = state.reachable && state.authorized;
+            document.getElementById('tgLogin').hidden = !state.reachable || signedIn;
+            document.getElementById('tgLogoutBtn').hidden = !signedIn;
+            document.getElementById('tgPasswordForm').hidden = state.loginState !== 'password_needed';
+            if (signedIn) stopTelegramQr();
+        }
+
+        function setTelegramMethod(method) {
+            ['qr', 'phone'].forEach(m => {
+                const button = document.getElementById(m === 'qr' ? 'tgMethodQr' : 'tgMethodPhone');
+                button.classList.toggle('active', m === method);
+                button.setAttribute('aria-pressed', String(m === method));
+            });
+            document.getElementById('tgQrPane').hidden = method !== 'qr';
+            document.getElementById('tgPhonePane').hidden = method !== 'phone';
+            if (method !== 'qr') stopTelegramQr();
+        }
+
+        function stopTelegramQr() {
+            if (telegramQrTimer) clearTimeout(telegramQrTimer);
+            telegramQrTimer = null;
+        }
+
+        function showTelegramQr(data) {
+            const box = document.getElementById('tgQrBox');
+            const stateEl = document.getElementById('tgQrState');
+            box.hidden = false;
+            if (data.qrImage) document.getElementById('tgQrImage').src = data.qrImage;
+            const messages = {
+                waiting: 'Waiting for the scan. The code refreshes if it expires.',
+                expired: 'The code expired. Show a new one.',
+                password_needed: 'Scanned. Enter the two-step verification password below.',
+                done: 'Signed in.',
+                error: 'Sign-in failed. Show a new code to try again.',
+            };
+            stateEl.textContent = messages[data.state] || '';
+        }
+
+        async function startTelegramQr(button) {
+            stopTelegramQr();
+            setButtonLoading(button, true);
+            try {
+                const data = await telegramPost('/api/telegram/login/qr');
+                showTelegramQr(data);
+                pollTelegramQr();
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        function pollTelegramQr() {
+            telegramQrTimer = setTimeout(async () => {
+                try {
+                    const response = await fetch('/api/telegram/login/qr');
+                    const data = await response.json();
+                    if (!response.ok) throw new Error(data.error || 'QR sign-in failed');
+                    showTelegramQr(data);
+                    if (data.state === 'waiting') return pollTelegramQr();
+                    if (data.state === 'expired') {
+                        // Telegram codes last about 30 s; get a fresh one while the page is open.
+                        if (currentTab === 'settings' && currentSettings === 'telegram') {
+                            showTelegramQr(await telegramPost('/api/telegram/login/qr'));
+                            return pollTelegramQr();
+                        }
+                    }
+                    if (data.state === 'done') showToast('Signed in to Telegram', 'success');
+                    loadTelegramAccount();
+                } catch (error) {
+                    showToast(error.message, 'error');
+                }
+            }, 2000);
+        }
+
+        async function sendTelegramCode(event) {
+            event.preventDefault();
+            const button = document.getElementById('tgSendCodeBtn');
+            setButtonLoading(button, true);
+            try {
+                await telegramPost('/api/telegram/login/phone', { phone: document.getElementById('tgPhone').value.trim() });
+                document.getElementById('tgCodeForm').hidden = false;
+                document.getElementById('tgCode').focus();
+                showToast('Telegram sent a login code to the account', 'success');
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        async function submitTelegramCode(event) {
+            event.preventDefault();
+            const button = document.getElementById('tgCodeBtn');
+            setButtonLoading(button, true);
+            try {
+                const data = await telegramPost('/api/telegram/login/code', { code: document.getElementById('tgCode').value.trim() });
+                document.getElementById('tgCode').value = '';
+                if (data.state === 'password_needed') {
+                    document.getElementById('tgPasswordForm').hidden = false;
+                    document.getElementById('tgPassword').focus();
+                } else {
+                    showToast('Signed in to Telegram', 'success');
+                    loadTelegramAccount();
+                }
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        async function submitTelegramPassword(event) {
+            event.preventDefault();
+            const button = document.getElementById('tgPasswordBtn');
+            const input = document.getElementById('tgPassword');
+            setButtonLoading(button, true);
+            try {
+                await telegramPost('/api/telegram/login/password', { password: input.value });
+                showToast('Signed in to Telegram', 'success');
+                loadTelegramAccount();
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                input.value = '';
+                setButtonLoading(button, false);
+            }
+        }
+
+        async function logoutTelegram(button) {
+            if (!confirm('Sign Feather out of Telegram? Telegram channel jobs stop until you sign in again.')) return;
+            setButtonLoading(button, true);
+            try {
+                await telegramPost('/api/telegram/logout');
+                showToast('Signed out of Telegram', 'success');
+                loadTelegramAccount();
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        function telegramChannelLabel(channel) {
+            return channel.username ? '@' + channel.username : 'c/' + channel.id;
+        }
+
+        async function loadTelegramImport() {
+            const state = await fetchTelegramStatus();
+            if (!state.enabled) return;
+            const hint = document.getElementById('tgImportHint');
+            const ready = state.reachable && state.authorized;
+            hint.hidden = ready;
+            hint.textContent = ready ? '' : (state.reachable
+                ? 'Sign in under Settings, Telegram account, before adding a channel.'
+                : telegramStatusText(state));
+            if (!ready) return;
+            try {
+                const response = await fetch('/api/telegram/channels');
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || 'Could not list channels');
+                telegramChannels = data.channels || [];
+                const select = document.getElementById('tgChannelPick');
+                select.innerHTML = '<option value="">Choose a joined channel</option>' + telegramChannels.map(c =>
+                    `<option value="${escapeHtml(String(c.id))}" ${c.noforwards ? 'disabled' : ''}>${escapeHtml(c.title || telegramChannelLabel(c))}${c.username ? ' (@' + escapeHtml(c.username) + ')' : ''}${c.noforwards ? ' - protected' : ''}</option>`).join('');
+            } catch (error) {
+                hint.hidden = false;
+                hint.textContent = error.message;
+            }
+        }
+
+        function chooseTelegramChannel(channel, topicId) {
+            telegramChosen = channel ? Object.assign({}, channel, { label: telegramChannelLabel(channel), topicId: topicId || null }) : null;
+            const out = document.getElementById('tgChannelChosen');
+            if (!telegramChosen) { out.textContent = ''; return; }
+            out.textContent = telegramChosen.noforwards
+                ? `${telegramChosen.title} has content protection on, so Feather will not import its files.`
+                : `Chosen: ${telegramChosen.title || telegramChosen.label} (${telegramChosen.label})${telegramChosen.topicId ? `, topic ${telegramChosen.topicId}` : ''}.`;
+        }
+
+        function pickTelegramChannel(id) {
+            chooseTelegramChannel(telegramChannels.find(c => String(c.id) === id) || null);
+        }
+
+        async function resolveTelegramChannel(button) {
+            const ref = document.getElementById('tgChannelRef').value.trim();
+            if (!ref) return;
+            setButtonLoading(button, true);
+            try {
+                const data = await telegramPost('/api/telegram/resolve', { ref });
+                chooseTelegramChannel(data.channel, data.topicId);
+                document.getElementById('tgChannelPick').value = '';
+            } catch (error) {
+                chooseTelegramChannel(null);
+                showToast(error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
+            }
+        }
+
+        function editTelegramJob(job) {
+            const form = document.getElementById('tgImportForm');
+            if (form.hidden) { showToast('Telegram channel import is turned off', 'error'); return; }
+            chooseTelegramChannel({ id: job.channelId, title: job.project, username: (job.project || '').startsWith('@') ? job.project.slice(1) : null }, job.topicId);
+            document.getElementById('tgChannelPick').value = String(job.channelId);
+            document.getElementById('tgAssetGlob').value = job.assetGlob || '*.ipa';
+            document.getElementById('tgExclude').value = job.assetExcludeGlob || '';
+            document.getElementById('tgMatchMode').value = job.assetMatchMode || 'glob';
+            document.getElementById('tgScanLimit').value = job.scanLimit || 50;
+            document.getElementById('tgBundleId').value = job.bundleIdentifier || '';
+            document.getElementById('tgPackage').value = job.package || '';
+            document.getElementById('tgCatalogId').value = job.catalogBundleIdentifier || '';
+            document.getElementById('tgCreateIfMissing').checked = !!job.createIfMissing;
+            document.getElementById('tgName').value = job.name || '';
+            document.getElementById('tgDeveloper').value = job.developerName || '';
+            document.getElementById('tgJobId').value = job.id;
+            document.getElementById('tgJobEnabled').checked = job.enabled !== false;
+            document.getElementById('tgSaveJobBtn').textContent = 'Update job';
+            document.getElementById('tgAdvanced').open = true;
+            form.scrollIntoView({ behavior: 'smooth' });
+        }
+
+        async function saveTelegramJob(event) {
+            event.preventDefault();
+            if (!telegramChosen) { showToast('Choose a channel first', 'error'); return; }
+            if (telegramChosen.noforwards) { showToast('That channel has content protection on, so Feather will not import from it', 'error'); return; }
+            const value = id => document.getElementById(id).value.trim();
+            const button = document.getElementById('tgSaveJobBtn');
+            const id = value('tgJobId') || ('tg-' + telegramChosen.label.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase());
+            setButtonLoading(button, true);
+            try {
+                await telegramPost('/api/auto-import/job', {
+                    id, provider: 'telegram', project: telegramChosen.label,
+                    channelId: telegramChosen.id, topicId: telegramChosen.topicId || null,
+                    scanLimit: parseInt(value('tgScanLimit'), 10) || 50,
+                    assetGlob: value('tgAssetGlob') || '*.ipa', assetExcludeGlob: value('tgExclude'),
+                    assetMatchMode: document.getElementById('tgMatchMode').value,
+                    bundleIdentifier: value('tgBundleId'), package: value('tgPackage'),
+                    catalogBundleIdentifier: value('tgCatalogId'),
+                    createIfMissing: document.getElementById('tgCreateIfMissing').checked,
+                    name: value('tgName'), developerName: value('tgDeveloper'),
+                    enabled: document.getElementById('tgJobEnabled').checked,
+                });
+                showToast('Job saved. Run it now from the list below, or wait for the schedule.', 'success');
+                document.getElementById('tgSaveJobBtn').textContent = 'Save & auto-import';
+                loadAutoImport();
+            } catch (error) {
+                showToast(error.message, 'error');
+            } finally {
+                setButtonLoading(button, false);
             }
         }
 

@@ -150,7 +150,28 @@ services:
     volumes:
       - ./data/fdroid:/repo
     restart: unless-stopped
+  # Plan 092: read-only Telegram reader for channel auto-import jobs. It
+  # logs in once as the operator's Telegram user account and is the only
+  # container that ever holds that session, in its own named volume (never
+  # under ./data, which the app mounts). Opt-in: set
+  # COMPOSE_PROFILES=telegram-user and TELEGRAM_CHANNEL_IMPORT=true. It gets
+  # only the variables it needs, not the whole .env, and no host port.
+  telegram-reader:
+    profiles: ["telegram-user"]
+    image: ghcr.io/t1nk333r/feather-telegram:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.telegram
+    container_name: feather-telegram-reader
+    environment:
+      - TELEGRAM_API_ID=${TELEGRAM_API_ID:-}
+      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH:-}
+      - TELEGRAM_READER_TOKEN=${TELEGRAM_READER_TOKEN:-}
+    volumes:
+      - telegram-reader-session:/var/lib/feather-telegram
+    restart: unless-stopped
 networks: {}
 
 volumes:
   telegram-bot-api-data:
+  telegram-reader-session:
