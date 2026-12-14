@@ -221,6 +221,32 @@ Notifications post catalog events to a chat. `add_app`, `add_version`, `delete_a
 
 ---
 
+## Sign in with Pocket ID (OIDC)
+
+The admin password always works. You can add a *Sign in with Pocket ID* button next to it, using OpenID Connect against [Pocket ID](https://pocket-id.org) or any other OIDC provider. It is off until `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set.
+
+1. At the provider, create an OIDC client. Register this callback URL, with your own host:
+
+   ```
+   https://<your-host>/auth/oidc/callback
+   ```
+
+   The app sits behind a TLS proxy and sees plain HTTP, so it never builds the callback from the request. It uses `OIDC_REDIRECT_URL` if set, or else `PUBLIC_BASE_URL` plus `/auth/oidc/callback`. With neither, the button stays off. The URL you register must match it exactly.
+2. Set these in `.env` and restart:
+
+   ```
+   OIDC_ISSUER=https://id.example.com
+   OIDC_CLIENT_ID=<client ID from the provider>
+   OIDC_CLIENT_SECRET=<client secret>   # leave empty for a public client
+   OIDC_ALLOWED_GROUPS=admins           # and/or OIDC_ALLOWED_SUBJECTS=<sub>
+   ```
+
+Only people on an allow-list get in: a user whose `sub` is in `OIDC_ALLOWED_SUBJECTS`, or who has a group from `OIDC_ALLOWED_GROUPS` in the ID token's `groups` claim. **With both empty, nobody gets in.** The button still shows, and says what to set. A refused login logs the user's `sub`, so you can find it there.
+
+Feather uses the authorization code flow with PKCE (S256), `state` and `nonce`, and asks for the scopes `openid profile email groups`. It reads the provider's `/.well-known/openid-configuration`, refuses one whose `issuer` differs from `OIDC_ISSUER`, and verifies the ID token's signature against the provider's JWKS (RS256 and other asymmetric algorithms only), plus its issuer, audience, expiry and nonce. A successful login gives exactly the session a password login gives, so changing `ADMIN_PASSWORD` or `SECRET_KEY` signs it out too. API tokens are unaffected. Errors (denied, an expired or reused link, an unreachable provider) appear in the sign-in dialog.
+
+---
+
 ## Configuration
 
 All settings go in `.env`, and [`.env.example`](./.env.example) explains every variable. These are the ones that matter most:
@@ -237,6 +263,11 @@ All settings go in `.env`, and [`.env.example`](./.env.example) explains every v
 | `APK_REJECT_DEBUGGABLE` | `false` | Refuse debuggable APKs on every upload path instead of publishing them with a warning. |
 | `DEVICE_BACKUPS` | `false` | Let phones keep their apps' settings here with a backups-only token (plan 088). The limits are `DEVICE_BACKUP_MAX_BYTES` (256 MiB), `DEVICE_BACKUP_KEEP` (30 per device) and `DEVICE_BACKUP_MAX_DEVICES` (20 per app). |
 | `SESSION_COOKIE_SECURE` | `false` | Mark the admin cookie `Secure`. Turn it on when a TLS proxy is in front. |
+| `OIDC_ISSUER` / `OIDC_CLIENT_ID` | none | Turn on *Sign in with Pocket ID*. See [Sign in with Pocket ID](#sign-in-with-pocket-id-oidc). |
+| `OIDC_CLIENT_SECRET` | none | The client secret. Leave it empty for a public client, which relies on PKCE alone. |
+| `OIDC_ALLOWED_SUBJECTS` / `OIDC_ALLOWED_GROUPS` | none | Comma-separated `sub` values and group names allowed to sign in. Both empty means nobody. |
+| `OIDC_REDIRECT_URL` | `PUBLIC_BASE_URL` + `/auth/oidc/callback` | The callback URL registered at the provider. |
+| `OIDC_PROVIDER_NAME` | `Pocket ID` | The name on the button. |
 | `DOWNLOAD_DEADLINE_SECONDS` | `1800` | Wall-clock limit for any download from a URL. |
 | `FDROID_KEYSTORE_PASSWORD` | none | Required for the `android` profile. |
 | `FDROID_UPDATE_INTERVAL` / `FDROID_UPDATE_TIMEOUT` | `15` / `1800` | Seconds between rebuild checks, and the maximum length of one rebuild in seconds. |
@@ -278,6 +309,7 @@ What the app does for you:
 
 - **Changes require sign-in or an API token.** The session cookie is `HttpOnly` and `SameSite=Lax`, and also `Secure` with `SESSION_COOKIE_SECURE=true`. Changing `ADMIN_PASSWORD` or `SECRET_KEY` signs out every existing session. Signing out clears only your own browser's cookie.
 - **API tokens never reach admin routes.** A publish token can upload, edit app details and read. It can never delete apps, change settings or create tokens. A backup token (`kind: backup`) can only list, upload and download device backups for its named apps, and only while `DEVICE_BACKUPS` is on. You can limit a publish token to named apps, and give any token an expiry. The app stores only a SHA-256 of each token (`data/api-tokens.json`, mode 600), and revoking a token takes effect on the next request.
+- **OIDC sign-in is optional and fails closed.** It only admits users on `OIDC_ALLOWED_SUBJECTS` or `OIDC_ALLOWED_GROUPS`, and with both empty it admits nobody. It never logs tokens or the client secret.
 - **Logins are throttled.** After 5 failed attempts from one client within 60 s, the app answers `429` with `Retry-After`, and a successful login clears the count. Behind a reverse proxy all clients share the proxy's address, so in practice one limit covers every client.
 - **The app caps what it reads from untrusted files.** It checks sizes before it decompresses any IPA or APK metadata (`Info.plist` at most 4 MB, `AndroidManifest.xml` at most 16 MB, icon images at most 8 MB, and an oversized `resources.arsc` is skipped), so a zip bomb can't exhaust memory. App names and descriptions always render as text.
 - **Security headers.** The app sends `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. A CSP sandboxes everything under `/fdroid/repo/`, because fdroidserver writes the repo name into its HTML without escaping it.

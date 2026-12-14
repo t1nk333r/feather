@@ -5,7 +5,8 @@
 - Python 3.11 runs in production, and CI also tests 3.14 for compatibility. The server uses Flask 2.3.3 on Waitress 3.0.2.
 - The admin UI in `templates/index.html` is vanilla HTML, CSS and JavaScript.
 - iOS artifacts live on local disk or in Garage S3 storage. Android uses a local F-Droid repository and an official `fdroidserver` sidecar.
-- `cryptography` 50.0.1 parses PKCS#12 files. It is the only cryptographic dependency, and it was added for certificate inspection.
+- `cryptography` 50.0.1 parses PKCS#12 files for certificate inspection.
+- `Authlib` 1.9.11, with `joserfc` 1.8.0, runs the optional OIDC sign-in: the code flow with PKCE, and ID token verification against the provider's JWKS.
 - The tests run with pytest: `ADMIN_PASSWORD=x .venv/bin/python -m pytest tests/ -q -p no:cacheprovider`.
 - Deployment uses Docker Compose. A GitHub Actions pipeline (`.github/workflows/ci.yml`) builds, smoke-tests and publishes the images.
 

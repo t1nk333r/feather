@@ -1367,6 +1367,11 @@
                 <div id="loginError" class="error-text" style="display:none; margin-bottom: 12px;"></div>
                 <button type="submit" class="btn" style="width: 100%;">Sign in</button>
             </form>
+            <!-- Shown only when the server has OIDC configured (/api/auth/options). -->
+            <div id="oidcLoginGroup" hidden>
+                <p class="muted" style="text-align: center; margin: 12px 0;">or</p>
+                <a id="oidcLogin" class="btn btn-secondary" style="width: 100%;" href="/auth/oidc/login">Sign in with Pocket ID</a>
+            </div>
         </div>
     </div>
 
@@ -3049,6 +3054,29 @@
             document.getElementById('loginForm').reset();
         }
 
+        // Offer the OIDC button when the server has it configured, and show
+        // an error the OIDC callback left in the session (the server hands it
+        // over once). Text only, never HTML.
+        async function loadLoginOptions(authed) {
+            try {
+                const response = await _origFetch('/api/auth/options');
+                const options = await response.json();
+                if (options.oidc && options.oidc.enabled) {
+                    const link = document.getElementById('oidcLogin');
+                    link.textContent = 'Sign in with ' + options.oidc.name;
+                    link.href = options.oidc.url;
+                    document.getElementById('oidcLoginGroup').hidden = false;
+                }
+                if (options.error && !authed) {
+                    const errorBox = document.getElementById('loginError');
+                    errorBox.textContent = options.error;
+                    errorBox.style.display = 'block';
+                }
+            } catch (error) {
+                // The password form still works without the options.
+            }
+        }
+
         async function checkSession() {
             try {
                 const response = await _origFetch('/api/session');
@@ -3058,6 +3086,7 @@
                 } else {
                     hideLogin();
                 }
+                await loadLoginOptions(!!result.authed);
                 return !!result.authed;
             } catch (error) {
                 // If the session check itself fails, err on the side of

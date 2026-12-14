@@ -32,6 +32,9 @@ from werkzeug.utils import secure_filename
 from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import safe_join
+from authlib.integrations.flask_client import OAuth
+from authlib.integrations.base_client import OAuthError, MismatchingStateError
+from joserfc.errors import JoseError
 
 import sys
 _SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts")
@@ -58,7 +61,8 @@ def _redact_secret(text):
     # TELEGRAM_BOT_TOKEN is part of every Bot API URL, so a failed notify()
     # logged it (requests puts the URL in its exception text).
     for name in ("ADMIN_PASSWORD", "SECRET_KEY", "GARAGE_S3_SECRET_ACCESS_KEY", "GARAGE_S3_ACCESS_KEY_ID",
-                 "GITHUB_TOKEN", "GITLAB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_HASH"):
+                 "GITHUB_TOKEN", "GITLAB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_HASH",
+                 "OIDC_CLIENT_SECRET"):
         val = os.environ.get(name)
         if val and len(val) >= 4 and val in s:
             s = s.replace(val, "***REDACTED***")
@@ -216,6 +220,59 @@ if SECRET_KEY:
 else:
     app.secret_key = os.urandom(32)
     logging.warning("SECRET_KEY not set — using a random key; sessions will not survive restart")
+
+# Optional "Sign in with Pocket ID" (OpenID Connect) next to the admin
+# password, which stays. Off unless OIDC_ISSUER and OIDC_CLIENT_ID are set
+# and a callback URL can be built. The app sits behind a TLS proxy and sees
+# plain HTTP, so the callback comes from configuration, never from the
+# request: OIDC_REDIRECT_URL, or PUBLIC_BASE_URL plus the callback path.
+OIDC_CALLBACK_PATH = "/auth/oidc/callback"
+OIDC_LOGIN_PATH = "/auth/oidc/login"
+OIDC_SCOPES = "openid profile email groups"
+OIDC_ISSUER = (_env("OIDC_ISSUER") or "").rstrip("/") or None
+OIDC_CLIENT_ID = _env("OIDC_CLIENT_ID")
+# Empty means a public client: PKCE alone protects the code exchange.
+OIDC_CLIENT_SECRET = _env("OIDC_CLIENT_SECRET")
+OIDC_PROVIDER_NAME = _env("OIDC_PROVIDER_NAME", "Pocket ID")
+OIDC_REDIRECT_URL = _env("OIDC_REDIRECT_URL") or (
+    PUBLIC_BASE_URL.rstrip("/") + OIDC_CALLBACK_PATH if PUBLIC_BASE_URL else None)
+
+
+def _csv_set(value):
+    return {item.strip() for item in (value or "").split(",") if item.strip()}
+
+
+# Who may sign in. A user gets in when their `sub` is listed or one of their
+# `groups` is. With both empty, nobody does: an unset allow-list must never
+# mean "anyone with an account at the provider".
+OIDC_ALLOWED_SUBJECTS = _csv_set(_env("OIDC_ALLOWED_SUBJECTS"))
+OIDC_ALLOWED_GROUPS = _csv_set(_env("OIDC_ALLOWED_GROUPS"))
+OIDC_ENABLED = bool(OIDC_ISSUER and OIDC_CLIENT_ID and OIDC_REDIRECT_URL)
+if (OIDC_ISSUER or OIDC_CLIENT_ID) and not OIDC_ENABLED:
+    logging.warning("OIDC sign-in is off: it needs OIDC_ISSUER, OIDC_CLIENT_ID, "
+                    "and OIDC_REDIRECT_URL or PUBLIC_BASE_URL")
+elif OIDC_ENABLED and not (OIDC_ALLOWED_SUBJECTS or OIDC_ALLOWED_GROUPS):
+    logging.warning("OIDC sign-in refuses everyone until OIDC_ALLOWED_SUBJECTS "
+                    "or OIDC_ALLOWED_GROUPS is set")
+if OIDC_ENABLED and urlparse(OIDC_REDIRECT_URL).scheme != "https":
+    logging.warning("The OIDC callback URL is not https; providers usually refuse it")
+
+oauth = OAuth(app)
+if OIDC_ENABLED:
+    oauth.register(
+        "oidc",
+        client_id=OIDC_CLIENT_ID,
+        client_secret=OIDC_CLIENT_SECRET,
+        server_metadata_url=OIDC_ISSUER + "/.well-known/openid-configuration",
+        client_kwargs={
+            "scope": OIDC_SCOPES,
+            "code_challenge_method": "S256",
+            "token_endpoint_auth_method": "client_secret_basic" if OIDC_CLIENT_SECRET else "none",
+            # requests has no default timeout; a dead provider must not
+            # hold a Waitress thread.
+            "default_timeout": 15,
+        },
+    )
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
@@ -3805,6 +3862,167 @@ def logout():
 @app.route('/api/session')
 def session_status():
     return jsonify({"authed": _session_authed()})
+
+
+# OIDC sign-in (see OIDC_* above). Both routes are browser navigations, so
+# they answer with redirects, never JSON or a 500. A failure goes back to
+# the sign-in dialog through the session, which /api/auth/options hands over
+# once, so no message text ever travels in a URL someone else could craft.
+_OIDC_SAFE_ALGS = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+                   "ES256", "ES384", "ES512", "EdDSA"}
+
+
+class _OidcFailure(Exception):
+    """A sign-in failure whose message is safe to show on the sign-in page."""
+
+
+def _oidc_unreachable():
+    return _OidcFailure(f"Could not reach {OIDC_PROVIDER_NAME}. Try again later.")
+
+
+def _oidc_fail(message):
+    session["login_error"] = message
+    return redirect("/")
+
+
+def _oidc_metadata(client):
+    """The provider's discovery document, checked before anything uses it."""
+    try:
+        metadata = client.load_server_metadata()
+    except (requests.RequestException, ValueError) as e:
+        logging.warning("OIDC discovery failed: %s", type(e).__name__)
+        raise _oidc_unreachable()
+    if not isinstance(metadata.get("issuer"), str) or metadata["issuer"].rstrip("/") != OIDC_ISSUER:
+        logging.error("OIDC discovery names issuer %r, not OIDC_ISSUER", metadata.get("issuer"))
+        client.server_metadata.clear()      # fetch again next time
+        raise _OidcFailure(f"{OIDC_PROVIDER_NAME} is misconfigured: its issuer does not match OIDC_ISSUER.")
+    methods = metadata.get("code_challenge_methods_supported")
+    if methods is not None and "S256" not in methods:
+        client.server_metadata.clear()
+        raise _OidcFailure(f"{OIDC_PROVIDER_NAME} does not support PKCE S256.")
+    # The ID token must carry the provider's asymmetric signature, never an
+    # HMAC or "none", whatever discovery lists. Authlib verifies against this
+    # list, and OIDC's default is RS256.
+    algs = [a for a in (metadata.get("id_token_signing_alg_values_supported") or ["RS256"])
+            if a in _OIDC_SAFE_ALGS]
+    if not algs:
+        client.server_metadata.clear()
+        raise _OidcFailure(f"{OIDC_PROVIDER_NAME} offers no ID token algorithm Feather accepts.")
+    metadata["id_token_signing_alg_values_supported"] = algs
+    return metadata
+
+
+def _oidc_allowed(claims):
+    sub = claims.get("sub")
+    if isinstance(sub, str) and sub in OIDC_ALLOWED_SUBJECTS:
+        return True
+    groups = claims.get("groups") or []
+    if isinstance(groups, str):
+        groups = [groups]
+    if not isinstance(groups, list):
+        return False
+    return any(isinstance(group, str) and group in OIDC_ALLOWED_GROUPS for group in groups)
+
+
+_OIDC_NO_ALLOWLIST = ("Sign-in with {name} is not set up yet: the operator must set "
+                      "OIDC_ALLOWED_SUBJECTS or OIDC_ALLOWED_GROUPS.")
+
+
+@app.route('/api/auth/options')
+def auth_options():
+    """Public. What the sign-in dialog offers, plus any error the OIDC
+    callback left for it (shown once)."""
+    error = session.pop("login_error", None) if "login_error" in session else None
+    return jsonify({
+        "oidc": {"enabled": True, "name": OIDC_PROVIDER_NAME, "url": OIDC_LOGIN_PATH} if OIDC_ENABLED
+        else {"enabled": False},
+        "error": error,
+    })
+
+
+@app.route(OIDC_LOGIN_PATH)
+def oidc_login():
+    if not OIDC_ENABLED:
+        return jsonify({"success": False, "error": "OIDC sign-in is not configured"}), 404
+    if not (OIDC_ALLOWED_SUBJECTS or OIDC_ALLOWED_GROUPS):
+        return _oidc_fail(_OIDC_NO_ALLOWLIST.format(name=OIDC_PROVIDER_NAME))
+    try:
+        _oidc_metadata(oauth.oidc)
+        # Authlib makes the state, nonce and PKCE verifier and keeps them in
+        # the signed session cookie until the callback.
+        return oauth.oidc.authorize_redirect(OIDC_REDIRECT_URL)
+    except _OidcFailure as e:
+        return _oidc_fail(str(e))
+    except Exception as e:
+        logging.error("OIDC sign-in could not start: %s", type(e).__name__)
+        return _oidc_fail(f"Sign-in with {OIDC_PROVIDER_NAME} failed. Try again.")
+
+
+@app.route(OIDC_CALLBACK_PATH)
+def oidc_callback():
+    if not OIDC_ENABLED:
+        return jsonify({"success": False, "error": "OIDC sign-in is not configured"}), 404
+    # Checked again here, so a flow started before the allow-list was
+    # emptied still fails closed.
+    if not (OIDC_ALLOWED_SUBJECTS or OIDC_ALLOWED_GROUPS):
+        return _oidc_fail(_OIDC_NO_ALLOWLIST.format(name=OIDC_PROVIDER_NAME))
+    name = OIDC_PROVIDER_NAME
+    try:
+        metadata = _oidc_metadata(oauth.oidc)
+        # Authlib checks the state, swaps the code (with the PKCE verifier)
+        # for tokens, verifies the ID token's signature against the JWKS,
+        # and checks these claims plus nonce, iat and azp. It checks aud only
+        # when told to, hence the explicit options.
+        token = oauth.oidc.authorize_access_token(
+            claims_options={
+                "iss": {"essential": True, "value": metadata["issuer"]},
+                "aud": {"essential": True, "value": OIDC_CLIENT_ID},
+                "sub": {"essential": True},
+                "exp": {"essential": True},
+            },
+            leeway=60,
+        )
+    except _OidcFailure as e:
+        return _oidc_fail(str(e))
+    except MismatchingStateError:
+        logging.warning("OIDC callback with an unknown or reused state")
+        return _oidc_fail("That sign-in link expired or was already used. Try again.")
+    except OAuthError as e:
+        # Raised for ?error=... from the provider and for a token endpoint
+        # refusal. Neither description is shown: a crafted link sets both.
+        logging.warning("OIDC sign-in refused: %s", e.error)
+        if e.error == "access_denied":
+            return _oidc_fail(f"Sign-in with {name} was canceled or denied.")
+        return _oidc_fail(f"{name} did not complete the sign-in. Try again.")
+    except requests.RequestException as e:
+        logging.warning("OIDC token or key request failed: %s", type(e).__name__)
+        return _oidc_fail(str(_oidc_unreachable()))
+    except JoseError as e:
+        # The error names the failed check (signature, a claim); it never
+        # holds the token.
+        logging.warning("OIDC ID token rejected: %s %s", type(e).__name__, getattr(e, "description", "") or "")
+        return _oidc_fail(f"The sign-in response from {name} failed verification.")
+    except Exception as e:
+        logging.error("OIDC callback failed: %s", type(e).__name__)
+        return _oidc_fail(f"Sign-in with {name} failed. Try again.")
+
+    claims = token.get("userinfo")
+    if not claims:
+        logging.warning("OIDC token response carried no ID token")
+        return _oidc_fail(f"The sign-in response from {name} failed verification.")
+    if not _oidc_allowed(claims):
+        # sub is an opaque ID, logged so the operator can add it to the list.
+        logging.warning("OIDC sign-in denied for sub %s: not in OIDC_ALLOWED_SUBJECTS "
+                        "or OIDC_ALLOWED_GROUPS", claims.get("sub"))
+        return _oidc_fail("This account may not sign in to Feather.")
+    # Exactly the state the password login sets, so requires_auth and the
+    # password fingerprint treat both the same.
+    session.clear()
+    session['authed'] = True
+    session['pw'] = _password_fingerprint()
+    session.permanent = True
+    logging.info("OIDC sign-in for sub %s", claims.get("sub"))
+    return redirect("/")
 
 @app.route('/source.json')
 def serve_source():
