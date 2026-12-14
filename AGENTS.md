@@ -88,7 +88,9 @@ A branch is not done until CI is green on it.
    inflated and 4 MiB of entitlements parsed. `tests/test_ipa_inspection.py`
    pins every default. IPA inspection runs under the catalogue lock.
 5. **Auth tiers.** There are three:
-   - `requires_auth` means an admin session only.
+   - `requires_auth` means an admin session only. The password login and
+     the optional OIDC login (`/auth/oidc/…`) set the same session, and OIDC
+     admits only users on its allow-lists, none when both are empty.
    - `requires_publish` means a session or an API token.
    - `requires_backup` means a session or a `kind: backup` token, and only
      while `DEVICE_BACKUPS` is on (plan 088).

@@ -18,6 +18,17 @@ services:
     environment:
       - FLASK_ENV=production
       - PYTHONUNBUFFERED=1
+      # Optional "Sign in with Pocket ID" (OIDC), off until OIDC_ISSUER and
+      # OIDC_CLIENT_ID are set. Prefer .env (see .env.example and the README);
+      # uncomment here only to override it. Register
+      # https://<your-host>/auth/oidc/callback at the provider.
+      # - OIDC_ISSUER=https://id.example.com
+      # - OIDC_CLIENT_ID=<client ID>
+      # - OIDC_CLIENT_SECRET=<client secret, or empty for a public client>
+      # - OIDC_REDIRECT_URL=https://<your-host>/auth/oidc/callback
+      # - OIDC_ALLOWED_GROUPS=admins
+      # - OIDC_ALLOWED_SUBJECTS=<sub>,<sub>
+      # - OIDC_PROVIDER_NAME=Pocket ID
     env_file:
       - .env
     restart: unless-stopped
