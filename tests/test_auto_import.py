@@ -989,3 +989,186 @@ def test_catalog_override_creates_missing_entry_under_catalog_id(authed_client):
     assert created is not None and created["name"] == "New App"
     assert [v["version"] for v in created["versions"]] == ["1.0.0"]
     assert app_module.source_manager.get_app("com.newapp.example") is None
+
+
+# ---------------------------------------------------------------------------
+# An unchanged release asset is not downloaded again
+# ---------------------------------------------------------------------------
+
+
+class _CountingRun:
+    """Runs one job against a candidate and counts the downloads."""
+
+    def __init__(self, client, content):
+        self.client = client
+        self.content = content
+        self.downloads = 0
+
+    def __call__(self, job_id, candidate=None, exc=None):
+        release_ingest = self.client.app_module.release_ingest
+        write = make_fake_stream_download(self.content)
+
+        def counting(*args, **kwargs):
+            self.downloads += 1
+            return write(*args, **kwargs)
+
+        mp = pytest.MonkeyPatch()
+        mp.setattr(release_ingest, "select_candidate", make_fake_select_candidate(candidate, exc))
+        mp.setattr(release_ingest, "stream_download", counting)
+        try:
+            resp = self.client.post("/api/auto-import/run", json={"id": job_id})
+        finally:
+            mp.undo()
+        assert resp.status_code == 200
+        return resp.get_json()["results"][job_id]
+
+
+def _ios_run(client, job_id="glapp", **job_overrides):
+    job = {**valid_gitlab_create_job(job_id), **job_overrides}
+    assert client.post("/api/auto-import/job", json=job).status_code == 200
+    run = _CountingRun(client, build_ipa_bytes(bundle_id="com.newapp.example", version="1.0.0"))
+    candidate = make_candidate(client.app_module.release_ingest)
+    assert run(job_id, candidate)["status"] == "published"
+    assert run.downloads == 1
+    return run, candidate
+
+
+def test_unchanged_ios_asset_is_skipped_without_a_download(authed_client):
+    run, candidate = _ios_run(authed_client)
+    records = len(authed_client.app_module.load_import_history()["records"])
+
+    result = run("glapp", candidate)
+
+    assert run.downloads == 1
+    assert result["status"] == "skipped"
+    assert result["version"] == "1.0.0"
+    # The admin UI ties a job without a bundleIdentifier to its app through this.
+    assert result["platforms"]["ios"]["preflight"]["bundleIdentifier"] == "com.newapp.example"
+    # Frequent checks must not push real imports out of the capped history.
+    assert len(authed_client.app_module.load_import_history()["records"]) == records
+    job = authed_client.get("/api/auto-import").get_json()["jobs"][0]
+    assert job["lastResult"]["status"] == "skipped"
+
+
+def test_a_skip_after_a_download_is_remembered_too(authed_client):
+    """The version was published by hand first, so the job itself never published it."""
+    job = {**valid_gitlab_create_job("byhand"), "bundleIdentifier": "com.example.app"}
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+    run = _CountingRun(authed_client, build_ipa_bytes(bundle_id="com.example.app", version="1.0.0"))
+    candidate = make_candidate(authed_client.app_module.release_ingest)
+
+    assert [run("byhand", candidate)["status"] for _ in range(2)] == ["skipped", "skipped"]
+    assert run.downloads == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"release_id": "2"},
+    {"asset_id": "2"},
+    {"asset_name": "Other.ipa"},
+    {"declared_size": 12345},
+    {"download_url": "https://gitlab.example.com/group/project/releases/1/Replaced.ipa"},
+])
+def test_a_changed_asset_is_downloaded(authed_client, change):
+    run, _ = _ios_run(authed_client)
+    run("glapp", make_candidate(authed_client.app_module.release_ingest, **change))
+    assert run.downloads == 2
+
+
+def test_a_version_deleted_from_the_catalog_is_imported_again(authed_client):
+    run, candidate = _ios_run(authed_client)
+    ok, message = authed_client.app_module.source_manager.delete_app("com.newapp.example")
+    assert ok, message
+
+    assert run("glapp", candidate)["status"] == "published"
+    assert run.downloads == 2
+
+
+def test_a_changed_job_identity_is_checked_against_the_file(authed_client):
+    run, candidate = _ios_run(authed_client)
+    job = {**valid_gitlab_create_job("glapp"), "bundleIdentifier": "com.other.example"}
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+
+    result = run("glapp", candidate)
+
+    assert run.downloads == 2
+    assert result["status"] == "error"
+    assert "does not match" in result["message"]
+
+
+def test_a_new_catalog_override_publishes_the_unchanged_asset_there(authed_client):
+    run, candidate = _ios_run(authed_client)
+    job = {**valid_gitlab_create_job("glapp"), "catalogBundleIdentifier": "com.newapp.patched"}
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+
+    assert run("glapp", candidate)["status"] == "published"
+    assert run.downloads == 2
+    assert authed_client.app_module.source_manager.get_app("com.newapp.patched")
+    assert run("glapp", candidate)["status"] == "skipped"
+    assert run.downloads == 2
+
+
+def test_an_edit_and_a_failed_check_keep_the_remembered_asset(authed_client):
+    run, candidate = _ios_run(authed_client)
+    job = {**valid_gitlab_create_job("glapp"), "enabled": False}
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+    assert run("glapp", exc=RuntimeError("provider down"))["status"] == "error"
+
+    assert run("glapp", candidate)["status"] == "skipped"
+    assert run.downloads == 1
+
+
+def test_a_failed_import_is_tried_again(authed_client):
+    job = {**valid_gitlab_create_job("glapp"), "bundleIdentifier": "com.other.example"}
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+    run = _CountingRun(authed_client, build_ipa_bytes(bundle_id="com.newapp.example"))
+    candidate = make_candidate(authed_client.app_module.release_ingest)
+
+    assert [run("glapp", candidate)["status"] for _ in range(2)] == ["error", "error"]
+    assert run.downloads == 2
+
+
+def test_unchanged_android_asset_is_skipped_until_its_apk_is_gone(authed_client, monkeypatch, tmp_path):
+    job = android_only_job(job_id="droid")
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+    patch_pyaxmlparser(monkeypatch, package="com.cross.app.android", version_code="9", version_name="1.9")
+    run = _CountingRun(authed_client, b"fake-apk-bytes")
+    candidate = make_candidate(authed_client.app_module.release_ingest,
+                               asset_name="App.apk", platform="android")
+
+    assert run("droid", candidate)["status"] == "published"
+    result = run("droid", candidate)
+    assert run.downloads == 1
+    assert result["status"] == "skipped"
+    assert (result["package"], result["versionName"]) == ("com.cross.app.android", "1.9")
+
+    (tmp_path / "fdroid" / "repo" / "com.cross.app.android_9.apk").unlink()
+    assert run("droid", candidate)["status"] == "published"
+    assert run.downloads == 2
+
+
+def test_one_unchanged_platform_does_not_hold_back_the_other(authed_client, monkeypatch, tmp_path):
+    release_ingest = authed_client.app_module.release_ingest
+    job = {**cross_platform_job("both"), "bundleIdentifier": None, "package": None}
+    assert authed_client.post("/api/auto-import/job", json=job).status_code == 200
+    patch_pyaxmlparser(monkeypatch, package="com.cross.app.android", version_code="9", version_name="1.9")
+    ios = make_candidate(release_ingest)
+    downloaded = []
+    write = make_fake_stream_download_by_platform({
+        "ios": build_ipa_bytes(bundle_id="com.newapp.example"), "android": b"fake-apk-bytes"})
+
+    def recording(session, candidate, *args, **kwargs):
+        downloaded.append(candidate.platform)
+        return write(session, candidate, *args, **kwargs)
+
+    monkeypatch.setattr(release_ingest, "stream_download", recording)
+
+    def run(candidates):
+        monkeypatch.setattr(release_ingest, "select_candidate", make_fake_select_candidate(candidates))
+        return authed_client.post("/api/auto-import/run", json={"id": "both"}).get_json()["results"]["both"]
+
+    # The release gains its APK after the IPA was imported.
+    run([ios])
+    result = run([ios, make_candidate(release_ingest, asset_id="2", asset_name="App.apk", platform="android")])
+
+    assert downloaded == ["ios", "android"]
+    assert {p: r["status"] for p, r in result["platforms"].items()} == {"ios": "skipped", "android": "published"}
