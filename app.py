@@ -5322,6 +5322,43 @@ def _summarize_auto_import_platforms(platforms):
     }
 
 
+def _auto_import_asset_key(candidate):
+    """Identify the exact release file a candidate points at. A replaced
+    GitHub asset gets a new id, but an edited GitLab link keeps its own, so
+    the name, size and URL count too. It is hashed because the store is
+    returned by GET /api/auto-import and a link URL may carry a token."""
+    identity = [candidate.provider, candidate.project, candidate.release_id, candidate.asset_id,
+                candidate.asset_name, candidate.declared_size, candidate.download_url]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _unchanged_auto_import_result(job, candidate):
+    """Return a skipped result when an earlier run already handled this exact
+    release file and its version is still here, or None when the file must be
+    downloaded. The version is the one that run read from the binary, never
+    one guessed from a tag or filename. What was remembered only saves the
+    download: the job's current identity fields and the catalogue decide."""
+    remembered = (job.get('imported') or {}).get(candidate.platform)
+    if not isinstance(remembered, dict) or remembered.get('asset') != _auto_import_asset_key(candidate):
+        return None
+    result = remembered.get('result') or {}
+    if candidate.platform == "ios":
+        bundle_id = (result.get('preflight') or {}).get('bundleIdentifier')
+        if not bundle_id or (job.get('bundleIdentifier') or bundle_id) != bundle_id:
+            return None
+        existing = source_manager.get_app(job.get('catalogBundleIdentifier') or bundle_id)
+        present = bool(existing) and any(
+            isinstance(v, dict) and v.get('version') == result.get('version')
+            for v in existing.get('versions', [])
+        )
+    else:
+        package = result.get('package')
+        if not package or (job.get('package') or package) != package:
+            return None
+        present = os.path.exists(android_repo.apk_path(package, result.get('versionCode')))
+    return {**result, "status": "skipped"} if present else None
+
+
 def _run_auto_import_job(job, base_url, session_req, tokens):
     """Run one auto-import job end to end for every platform it has an
     identity for (select, download, extract, publish), reusing the same
@@ -5333,7 +5370,12 @@ def _run_auto_import_job(job, base_url, session_req, tokens):
     plan 083's `select_candidate` returns at most one candidate per
     platform. Each is downloaded, validated, and published on its own
     (`_run_auto_import_ios_candidate` / `_run_auto_import_android_candidate`),
-    so one platform's failure or skip never blocks or hides the other."""
+    so one platform's failure or skip never blocks or hides the other.
+
+    A release file that an earlier run already handled is not downloaded
+    again (`_unchanged_auto_import_result`). That skip appends no history
+    record, because frequent checks would push the real imports out of the
+    capped history. lastRunAt still shows that the check ran."""
     run_started = time.monotonic()
     job_obj = release_ingest.Job(
         id=job.get('id') or '',
@@ -5367,22 +5409,38 @@ def _run_auto_import_job(job, base_url, session_req, tokens):
         return result
 
     platforms = {}
+    imported = {}
     for candidate in candidates or []:
+        try:
+            unchanged = _unchanged_auto_import_result(job, candidate)
+        except Exception:
+            # The check only saves a download, so on any doubt download.
+            logging.exception("auto-import job %s: could not check the last import", job.get('id'))
+            unchanged = None
+        if unchanged:
+            platforms[candidate.platform] = unchanged
+            continue
         if candidate.platform == "ios":
             platforms["ios"] = _run_auto_import_ios_candidate(
                 job_obj, job, base_url, session_req, tokens, candidate, run_started)
         elif candidate.platform == "android":
             platforms["android"] = _run_auto_import_android_candidate(
                 job_obj, job, session_req, tokens, candidate, run_started)
+        outcome = platforms.get(candidate.platform) or {}
+        if outcome.get("status") in ("published", "skipped"):
+            imported[candidate.platform] = {
+                "asset": _auto_import_asset_key(candidate), "result": outcome,
+            }
 
     result = _summarize_auto_import_platforms(platforms)
-    _persist_auto_import_job_result(job, result)
+    _persist_auto_import_job_result(job, result, imported)
     return result
 
 
-def _persist_auto_import_job_result(job, result):
-    """Persist lastRunAt/lastResult onto the stored job. Best effort. Never
-    raises, matching `_run_auto_import_job`'s own contract."""
+def _persist_auto_import_job_result(job, result, imported=None):
+    """Persist lastRunAt/lastResult onto the stored job, and the release
+    files this run handled onto its `imported`. Best effort. Never raises,
+    matching `_run_auto_import_job`'s own contract."""
     try:
         def stamp_job(data):
             now = datetime.now(timezone.utc).isoformat()
@@ -5390,6 +5448,8 @@ def _persist_auto_import_job_result(job, result):
                 if stored.get('id') == job.get('id'):
                     stored['lastRunAt'] = now
                     stored['lastResult'] = result
+                    if imported:
+                        stored['imported'] = {**(stored.get('imported') or {}), **imported}
                     break
 
         mutate_auto_import(stamp_job)
@@ -6027,6 +6087,8 @@ def auto_import_upsert_job():
         if existing_idx is not None:
             stored_job['lastRunAt'] = jobs[existing_idx].get('lastRunAt')
             stored_job['lastResult'] = jobs[existing_idx].get('lastResult')
+            if jobs[existing_idx].get('imported'):
+                stored_job['imported'] = jobs[existing_idx]['imported']
             jobs[existing_idx] = stored_job
         else:
             stored_job['lastRunAt'] = None

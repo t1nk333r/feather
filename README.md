@@ -196,7 +196,7 @@ The importer supports `owner/repo` on github.com and `namespace/project` on gitl
 
 ### Auto-import inside the app
 
-On the **Import** tab, *Save & auto-import* stores the same kind of job in the app. A background scheduler runs each enabled job every `intervalHours`. Use this or cron for a given repo, not both.
+On the **Import** tab, *Save & auto-import* stores the same kind of job in the app. A background scheduler runs each enabled job every `intervalHours`. A run downloads a release file only when it is new to that job or its version is no longer in the store, so a short interval is cheap. Use this or cron for a given repo, not both.
 
 ### Telegram ingest and notifications
 
